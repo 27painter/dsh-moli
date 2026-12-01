@@ -1,12 +1,13 @@
 # dsh-moli
 
-[![npm version](https://img.shields.io/npm/v/dsh-moli)](https://www.npmjs.com/package/dsh-moli)
-[![license](https://img.shields.io/npm/l/dsh-moli)](LICENSE)
-[![Cross-agent: DSH | Codex | OpenCode](https://img.shields.io/badge/cross--agent-DSH_%7C_Codex_%7C_OpenCode-6f42c1?style=for-the-badge)](#install)
-[![listed in awesome-dsh-plugin](https://img.shields.io/badge/awesome--dsh--plugin-listed-3964fe)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
-[![HOL Trust Score](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3D27painter%252Fmoli%26metric%3Dtrust%26style%3Dfor-the-badge)](https://hol.org/registry/plugins/27painter%2Fmoli)
-[![listed in Awesome Codex Plugins](https://img.shields.io/badge/Awesome_Codex_Plugins-listed-3964fe)](https://github.com/hashgraph-online/awesome-codex-plugins)
-[![listed in Awesome Moli](https://img.shields.io/badge/Awesome_Moli-listed-3964fe)](https://github.com/lexmount/awesome-moli)
+[![cross-agent: DSH · Codex · OpenCode](https://img.shields.io/static/v1?label=cross-agent&message=DSH%20%C2%B7%20Codex%20%C2%B7%20OpenCode&color=e05a3a&labelColor=1f2937&style=flat-square)](#install)
+[![npm version](https://img.shields.io/npm/v/dsh-moli?style=flat-square&logo=npm&logoColor=white&label=npm&labelColor=1f2937&color=cb3837)](https://www.npmjs.com/package/dsh-moli)
+[![npm downloads](https://img.shields.io/npm/dt/dsh-moli?style=flat-square&logo=npm&logoColor=white&label=downloads&labelColor=1f2937&color=2ea043)](https://www.npmjs.com/package/dsh-moli)
+[![license](https://img.shields.io/static/v1?label=license&message=MIT&color=3b82f6&labelColor=1f2937&style=flat-square)](LICENSE)
+[![awesome-dsh-plugin](https://img.shields.io/static/v1?label=awesome-dsh-plugin&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
+[![Awesome Codex Plugins](https://img.shields.io/static/v1?label=Awesome%20Codex%20Plugins&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/hashgraph-online/awesome-codex-plugins)
+[![Awesome Moli](https://img.shields.io/static/v1?label=Awesome%20Moli&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/lexmount/awesome-moli)
+[![HOL trust score](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3D27painter%252Fmoli%26metric%3Dtrust&style=flat-square&labelColor=1f2937&label=HOL%20trust%20score)](https://hol.org/registry/plugins/27painter%2Fmoli)
 
 A local browser bridge for **DeepSeek Harness (DSH)**, **Codex**, and **OpenCode**.
 It wraps [Moli](https://github.com/lexmount/moli), a Rust headless browser for AI agents, to fetch

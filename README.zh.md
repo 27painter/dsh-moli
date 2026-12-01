@@ -1,12 +1,13 @@
 # dsh-moli
 
-[![npm 版本](https://img.shields.io/npm/v/dsh-moli)](https://www.npmjs.com/package/dsh-moli)
-[![license](https://img.shields.io/npm/l/dsh-moli)](LICENSE)
-[![跨 Agent：DSH | Codex | OpenCode](https://img.shields.io/badge/%E8%B7%A8_Agent-DSH_%7C_Codex_%7C_OpenCode-6f42c1?style=for-the-badge)](#安装)
-[![已收录于 awesome-dsh-plugin](https://img.shields.io/badge/awesome--dsh--plugin-%E5%B7%B2%E6%94%B6%E5%BD%95-3964fe)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
-[![HOL 信任分](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3D27painter%252Fmoli%26metric%3Dtrust%26style%3Dfor-the-badge)](https://hol.org/registry/plugins/27painter%2Fmoli)
-[![已收录于 Awesome Codex Plugins](https://img.shields.io/badge/Awesome_Codex_Plugins-%E5%B7%B2%E6%94%B6%E5%BD%95-3964fe)](https://github.com/hashgraph-online/awesome-codex-plugins)
-[![已收录于 Awesome Moli](https://img.shields.io/badge/Awesome_Moli-%E5%B7%B2%E6%94%B6%E5%BD%95-3964fe)](https://github.com/lexmount/awesome-moli)
+[![跨 Agent：DSH · Codex · OpenCode](https://img.shields.io/static/v1?label=cross-agent&message=DSH%20%C2%B7%20Codex%20%C2%B7%20OpenCode&color=e05a3a&labelColor=1f2937&style=flat-square)](#安装)
+[![npm 版本](https://img.shields.io/npm/v/dsh-moli?style=flat-square&logo=npm&logoColor=white&label=npm&labelColor=1f2937&color=cb3837)](https://www.npmjs.com/package/dsh-moli)
+[![npm 下载量](https://img.shields.io/npm/dt/dsh-moli?style=flat-square&logo=npm&logoColor=white&label=downloads&labelColor=1f2937&color=2ea043)](https://www.npmjs.com/package/dsh-moli)
+[![license](https://img.shields.io/static/v1?label=license&message=MIT&color=3b82f6&labelColor=1f2937&style=flat-square)](LICENSE)
+[![awesome-dsh-plugin](https://img.shields.io/static/v1?label=awesome-dsh-plugin&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
+[![已收录于 Awesome Codex Plugins](https://img.shields.io/static/v1?label=Awesome%20Codex%20Plugins&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/hashgraph-online/awesome-codex-plugins)
+[![已收录于 Awesome Moli](https://img.shields.io/static/v1?label=Awesome%20Moli&message=listed&color=3b82f6&labelColor=1f2937&style=flat-square)](https://github.com/lexmount/awesome-moli)
+[![HOL 信任分](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3D27painter%252Fmoli%26metric%3Dtrust&style=flat-square&labelColor=1f2937&label=HOL%20trust%20score)](https://hol.org/registry/plugins/27painter%2Fmoli)
 
 面向 **DeepSeek Harness（DSH）**、**Codex** 与 **OpenCode** 的本地浏览器桥。
 它封装 [Moli](https://github.com/lexmount/moli)——一个为 AI agent 打造的 Rust 无头浏览器——用于抓取
