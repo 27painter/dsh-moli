@@ -28,7 +28,7 @@ JavaScript 渲染页面、搜索网页，以及生成截图或 PDF。
 
 | 使用端 | 提供的能力 |
 |---|---|
-| DSH | `moli_fetch`、`moli_probe` |
+| DSH | `moli_fetch`、`moli_probe`，以及免 API Key 的 `web_search` 提供方 `moli` |
 | Codex | `moli_search`、`moli_fetch`、`moli_capture`、`moli_probe` |
 | OpenCode | 免费 `websearch` 提供方，以及 `moli_fetch`、`moli_capture`、`moli_probe` |
 
@@ -44,12 +44,10 @@ DSH 适配器只注册两个工具，Codex 与 OpenCode 注册四个。差别在
   工具不该共用只读那一档；DSH 的工具契约没有这个维度（只有 `isConcurrencySafe`），再加一个名字
   只会多一份 schema、多一个让模型二选一的分叉，却换不到任何权限语义。
 - **DSH 的搜索归宿主。** DSH 自带 `web_search` 工具，底层是可插拔的 provider
-  （`ctx.web.registerSearchProvider`）。浏览器搜索在这里应该做成 provider：在设置页或
-  `DSH_WEB_SEARCH_PROVIDER` 里选择，并直接继承宿主的引用渲染、取消、错误码与会话回放。另开一个
-  `moli_search` 工具会让模型有两个搜索入口，还绕开这些机制。Codex 没有这个插槽，所以那边是工具
-  （`moli_search`）；OpenCode 的插槽就是 websearch provider，它注册的正是这个。
-
-基于 Moli 的 DSH 搜索 provider 不在本次版本范围内。
+  （`ctx.web.registerSearchProvider`）。本插件在此注册免 API Key 的 `moli` provider——在配置
+  里设置 `web.searchProvider: moli` 或环境变量 `DSH_WEB_SEARCH_PROVIDER=moli` 即可启用，并直接继承
+  宿主的引用渲染、取消、错误码与会话回放，而无需新增重复的 `moli_search` 工具。Codex 没有这个插槽，
+  所以那边是工具（`moli_search`）；OpenCode 的插槽就是 websearch provider，它注册的正是这个。
 
 ## 安装
 
@@ -103,14 +101,14 @@ Codex 收录页：[Awesome Codex Plugins](https://github.com/hashgraph-online/aw
 #### OpenCode
 
 ```powershell
-opencode plugin add opencode-moli@3.2.0
+opencode plugin add opencode-moli@3.2.1
 ```
 
 或写入 `opencode.json` / `opencode.jsonc`：
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.0"]
+  "plugins": ["opencode-moli@3.2.1"]
 }
 ```
 
@@ -132,6 +130,8 @@ Codex 还可以使用浏览器搜索：
 moli_search query="current Rust release"
 ```
 
+在 DSH 中设置 `DSH_WEB_SEARCH_PROVIDER=moli`（或在 profile 的 `web` 插件配置 `searchProvider: moli`），内置 `web_search` 即可无需 API Key 使用本地 Moli 搜索。
+
 在 OpenCode 中，插件会注册 `moli` 搜索提供方，因此内置 `websearch` 工具无需额外的搜索 API Key。
 
 ## 用法
@@ -139,7 +139,7 @@ moli_search query="current Rust release"
 `moli_fetch` 支持：
 
 ```text
-url, dump, writeTo, selector, eval, scroll, wait,
+url, dump, writeTo, selector, eval, scroll, stripHidden, wait,
 waitSelector, waitScript, waitResponseUrl, waitResponseJson, delayMs,
 timeoutMs, maxChars, headers, userAgent, layout, scrollbars, noJs,
 noCss, resources, withFrames, insecureTls, failOnHttpError,
@@ -160,6 +160,13 @@ moli_fetch url=https://example.com/missing failOnHttpError=true
 
 `writeTo` 会自动创建缺失的父目录，截图或 PDF 的落地路径不必预先存在；只有路径本身是目录、
 或目录无法创建时才会报错。
+
+所有文本输出路径（`dump`、`selector`、`eval` 以及 `failOnHttpError` 错误体）共用同一套
+`maxChars` 与 `writeTo` 约束：传入 `writeTo` 会将完整文本落盘；内联文本超出 `maxChars` 时保留
+头尾并标记 `truncated: true`；`failOnHttpError` 错误体默认内联上限为 8,000 字符（可通过
+`maxChars` 或 `writeTo` 覆盖）。文本转储与 `selector` 默认开启 `stripHidden: true`，跳过
+`hidden`、`aria-hidden="true"`、`display: none` 与 `visibility: hidden` 元素；如需保留可显式传
+`stripHidden: false`。
 
 ### 列表优先使用 `selector`
 
@@ -199,7 +206,8 @@ DSH 配置是可选的，写在 profile patch 层：
         defaultTimeoutMs: 30000
         maxChars: 200000
         proxy: 'http://127.0.0.1:7890'
-        insecureTls: true
+        insecureTls: false
+        searchUrls: 'https://html.duckduckgo.com/html/?q={query}|https://www.baidu.com/s?wd={query}'
 ```
 
 这些字段也可以在 DSH 插件设置页修改。
@@ -233,9 +241,10 @@ OpenCode 在插件项中接受对应选项，也读取相同的 `MOLI_*` 环境�
 
 ## 搜索
 
-Codex 的 `moli_search` 与 OpenCode 的 `moli` 搜索提供方都用 Moli 渲染配置的公开结果页，再提取
-普通结果链接。提供方按顺序尝试：DuckDuckGo HTML、百度、Bing、Brave。搜索等待
-`domcontentloaded`；实测 DuckDuckGo HTML 约 1.0–1.2 秒返回 10 条结果。
+DSH 的 `moli` 搜索提供方（`ctx.web.registerSearchProvider`）、Codex 的 `moli_search` 与
+OpenCode 的 `moli` 搜索提供方共用同一套搜索核心，用 Moli 渲染配置的公开结果页并提取普通结果链接。
+提供方按顺序尝试：DuckDuckGo HTML、百度、Bing、Brave。搜索等待 `domcontentloaded`；实测
+DuckDuckGo HTML 约 1.0–1.2 秒返回 10 条结果。
 
 结果在采用前会做相关性校验：若某个提供方返回的标题、URL 和摘要里都没有查询词，就判为无效尝试
 （这通常是中间层把响应串成了别人的页面，或遇到反爬拦截页），换下一个提供方。全部提供方失败或
@@ -260,8 +269,8 @@ URL；百度的 `link?url=` 链接仍需再跟一次跳转。
 
 - Moli 引擎不包含在任何 npm 包中。
 - 暂不提供 Moli 的 CDP/WebDriver server 和会话导入命令。
-- 普通抓取无法中途取消；引擎安装是异步的。
-- `insecureTls` 默认 `true`，用于兼容带过滤代理的网络；健康网络建议设为 `false`。
+- 支持通过 `AbortSignal` 中途取消（DSH、OpenCode 与 Codex MCP `notifications/cancelled` 均已接入）。
+- `insecureTls` 默认 `false` 以执行完整 TLS 校验（`moli_probe` 会报告当前 TLS 校验状态）；仅在过滤代理阻断 CRL/OCSP 时设为 `true`。
 - 需要把 4xx/5xx 视为失败时，使用 `failOnHttpError=true`。
 - 部分 Windows DSH 沙箱需要 `danger-full-access` 才能完成 HTTPS 请求。
 - `writeTo` 产物写入会串行执行。
@@ -285,17 +294,18 @@ node verify/empty-verify.mjs
 
 ## 版本
 
-### 3.2.0
+### 3.2.1
 
-搜索默认顺序改为 DuckDuckGo HTML → 百度 → Bing → Brave，并等待 `domcontentloaded`。某提供方返回的
-标题、URL、摘要与查询词零命中时判为无效尝试，换下一个提供方；全部失败时返回 `ok: false` 并附每个
-提供方的 `attempts`。代理参数移到 `--` 分隔符之前，因此 `MOLI_PROXY`、`HTTPS_PROXY`、
-`HTTP_PROXY`、`ALL_PROXY` 和每次调用的 `proxy` 现在对 fetch、搜索、截图与 probe 都生效。
-`writeTo` 会自动创建缺失的父目录；`moli_probe` 会报告已配置的搜索提供方与代理状态。
+统一了 `dump`、`selector`、`eval` 与 `failOnHttpError` 错误体的文本体积限制与 `writeTo` 落盘路径
+（错误体默认内联上限 8,000 字符）。在 DSH 中通过 `ctx.web.registerSearchProvider` 注册免 API Key 的
+`moli` 搜索提供方（`DSH_WEB_SEARCH_PROVIDER=moli` 或 `web.searchProvider: moli`），不增加多余工具入口。
+新增 `stripHidden`（文本转储与 `selector` 默认开启）、基于 `AbortSignal` 的中途取消（含 Codex MCP
+`notifications/cancelled`），并将 `insecureTls` 默认值收紧为 `false`，同时在 `moli_probe` 报告 TLS 校验状态。
 
 <details>
 <summary>更早版本</summary>
 
+- **3.2.0** — 搜索默认顺序改为 DuckDuckGo HTML → 百度 → Bing → Brave（`domcontentloaded`），增加相关性校验、修复 `--http-proxy` 位置、`writeTo` 自动创建父目录，并在 `moli_probe` 报告搜索提供方与代理状态。
 - **3.1.0** — 新增原生 OpenCode V2 适配器，包括免费搜索、`moli_fetch`、`moli_capture` 与 `moli_probe`。DSH 与 Codex 的工具契约保持不变。
 - **2.1.1** — 增加 Codex 目录元数据、安全文件、固定 SHA 的 Actions 和 HOL 扫描工作流。
 - **2.1.0** — 增加 Codex MCP 适配器及 search、fetch、capture、probe 工具。

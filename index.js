@@ -1,6 +1,7 @@
 /** Host half of dsh-moli: expose the local `moli` headless browser as callable tools. */
 import { MANUAL_INSTALL, installMoli, uninstallMoli } from './lib/install.js';
-import { findMoli, moliCandidates, moliVersion, probe, runFetch } from './lib/moli.js';
+import { findMoli, moliCandidates, moliVersion, probeAsync, runFetchAsync } from './lib/moli.js';
+import { clampSearchLimit, parseSearchUrls, providerLabel, runSearchAsync } from './lib/search.js';
 
 export const name = 'dsh-moli';
 export const inject = ['tools'];
@@ -27,12 +28,11 @@ try {
 const DEFAULTS = {
   defaultTimeoutMs: 30000,
   maxChars: 200000,
-  // Behind this machine's filtering proxy Schannel cannot reach the CRL/OCSP
-  // responder, so GitHub and some APIs fail with
-  // `CRYPT_E_REVOCATION_OFFLINE` ("the revocation server is offline").
-  // moli's no-verify flag clears that; set insecureTls: false to enforce full
-  // certificate checks on a network that can reach the responders.
-  insecureTls: true,
+  // Enforce full TLS host verification by default. Behind a filtering proxy that
+  // blocks CRL/OCSP responders (`CRYPT_E_REVOCATION_OFFLINE`), set
+  // `insecureTls: true` explicitly in plugin config or per call.
+  insecureTls: false,
+  searchUrls: '',
 };
 
 /**
@@ -53,6 +53,7 @@ export const Config = z
     insecureTls: z.boolean().default(DEFAULTS.insecureTls),
     proxy: z.string().default(''),
     exePath: z.string().default(''),
+    searchUrls: z.string().default(DEFAULTS.searchUrls),
     // Engine lifecycle, driven by the settings form. The form writes an action
     // (`install` / `uninstall`) and the Host executes it asynchronously, then
     // reports the outcome back through `engineState` / `engineVersion` and resets
@@ -145,7 +146,8 @@ const FETCH_PARAMETERS = {
     noCss: { type: 'boolean', description: 'Disable page-authored CSS.' },
     resources: { type: 'boolean', description: 'Also fetch images, fonts, audio, video, and text tracks.' },
     withFrames: { type: 'boolean', description: 'Include subframes in the output.' },
-    insecureTls: { type: 'boolean', description: 'Skip TLS host verification. Use only for a known-broken local endpoint.' },
+    stripHidden: { type: 'boolean', description: 'Remove hidden DOM elements (`hidden`, `aria-hidden="true"`, `display: none`, `visibility: hidden`) before extracting text/markdown or selector matches. Defaults to true for text dumps and selector.' },
+    insecureTls: { type: 'boolean', description: 'Skip TLS host verification. Use only for a known-broken local endpoint or filtering proxy.' },
     proxy: {
       type: 'string',
       description: 'Forward proxy for this call, e.g. "http://127.0.0.1:7890". Overrides the plugin configuration for one call; loopback URLs always bypass it.',
@@ -182,6 +184,7 @@ const FETCH_OUTPUT_SCHEMA = {
     selector: { type: 'string' },
     matched: { type: 'integer' },
     truncated: { type: 'boolean' },
+    aborted: { type: 'boolean' },
     error: { type: 'string' },
     hint: { type: 'string' },
     status: { type: 'integer' },
@@ -205,6 +208,10 @@ const PROBE_OUTPUT_SCHEMA = {
     version: { type: 'string' },
     httpsOk: { type: 'boolean' },
     httpsOkScope: { type: 'string' },
+    insecureTls: { type: 'boolean' },
+    tlsVerification: { type: 'string' },
+    proxy: { type: 'string' },
+    searchProviders: { type: 'array', items: { type: 'string' } },
     sandboxTlsBlock: { type: 'boolean' },
     revocationBlock: { type: 'boolean' },
     detail: { type: 'string' },
@@ -228,6 +235,11 @@ const PROBE_OUTPUT_SCHEMA = {
  */
 function renderFetch(_args, value) {
   if (value.ok !== true) {
+    if (value.aborted === true) {
+      const lines = [`moli fetch aborted for ${value.url}: ${value.error ?? 'cancelled'}`];
+      if (typeof value.hint === 'string' && value.hint !== '') lines.push(`Next: ${value.hint}`);
+      return [{ type: 'text', text: lines.join('\n') }];
+    }
     const status = typeof value.status === 'number' ? ` (HTTP ${String(value.status)})` : '';
     const lines = [`moli fetch failed for ${value.url}${status}: ${value.error ?? 'unknown error'}`];
     if (value.sandboxTlsBlock === true) lines.push('Cause: the DSH sandbox blocks Schannel client credentials (HTTPS only).');
@@ -238,14 +250,15 @@ function renderFetch(_args, value) {
     // from spending their time on a proxy that was never the problem.
     else if (value.conditionTimedOut === true) lines.push('Cause: the page loaded, but the wait condition never became true — this is not a network problem.');
     if (typeof value.hint === 'string' && value.hint !== '') lines.push(`Next: ${value.hint}`);
-     // An HTTP error keeps its body under `failOnHttpError`. Reporting the failure
+    // An HTTP error keeps its body under `failOnHttpError`. Reporting the failure
     // without the body would throw away the error page, which is the part worth
-    // reading -- and for a binary dump the body is the file that was written. A
-    // selector failure is different: there is no server body to show, and the
+    // reading -- and when writeTo was passed, the body is the file that was written.
+    // A selector failure is different: there is no server body to show, and the
     // message already says what did not match.
-    if (value.httpError === true && value.kind === 'binary' && typeof value.path === 'string') {
+    if (value.httpError === true && typeof value.path === 'string') {
       lines.push(`The error page was still written to ${value.path} (${String(value.bytes)} bytes).`);
     } else if (value.httpError === true && typeof value.content === 'string' && value.content !== '') {
+      if (typeof value.note === 'string' && value.note !== '') lines.push('', value.note);
       lines.push('', 'The server\'s response body:', '', value.content);
     } else if (typeof value.selector === 'string') {
       lines.push(`Selector: ${JSON.stringify(value.selector)}`
@@ -273,7 +286,11 @@ function renderFetch(_args, value) {
     parts.push(`Selector ${JSON.stringify(value.selector)} matched ${String(value.matched)} element(s).`);
   }
   if (typeof value.note === 'string' && value.note !== '') parts.push(value.note);
-  parts.push(String(value.content ?? ''));
+  if (typeof value.path === 'string') {
+    parts.push(`Output written to ${value.path} (${String(value.bytes)} bytes). Read that file to inspect it.`);
+  } else {
+    parts.push(String(value.content ?? ''));
+  }
   return [{ type: 'text', text: parts.join('\n\n') }];
 }
 
@@ -311,12 +328,23 @@ function renderProbe(_args, value) {
     value.httpsOk === true
       ? 'HTTPS fetch works from this process.'
       : `HTTPS fetch failed: ${String(value.detail)}`,
+    value.insecureTls === true
+      ? 'TLS verification: disabled (insecureTls=true) — HTTPS certificate checks are bypassed; set insecureTls: false on a healthy network.'
+      : 'TLS verification: enabled.',
   ];
+  if (typeof value.proxy === 'string') {
+    lines.push(`Proxy: ${value.proxy === '' ? 'not configured (direct)' : value.proxy}`);
+  }
+  if (Array.isArray(value.searchProviders) && value.searchProviders.length > 0) {
+    lines.push(`Search providers: ${value.searchProviders.join(' → ')}`);
+  }
   if (value.sandboxTlsBlock === true) {
     lines.push('This is the DSH sandbox Schannel restriction; retry the failing call with sandbox_permissions "danger-full-access".');
   }
   if (value.revocationBlock === true) {
-    lines.push('The certificate-revocation responder is unreachable through this network, so the plugin\'s insecureTls default matters: calls already pass the no-verify flag unless a call sets insecureTls: false.');
+    lines.push(value.insecureTls === true
+      ? 'The certificate-revocation responder is unreachable through this network; insecureTls is enabled and passes the no-verify flag.'
+      : 'The certificate-revocation responder is unreachable through this network; enable insecureTls: true in plugin config (or per call) if a filtering proxy blocks CRL/OCSP checks.');
   }
   return [{ type: 'text', text: lines.join('\n') }];
 }
@@ -334,15 +362,26 @@ export function apply(ctx, config) {
   // The Config schema is declared volatile, so DSH hands it as a live reference
   // whose `.get()` reads the current values; a deployment that mounts an older
   // loader without volatile wiring passes a plain object instead. Read either.
-  const options = typeof config?.get === 'function' ? config.get() : (config ?? {});
-  // Mutable: a successful install resolves a path this process can use at once,
-  // without waiting for a restart to re-run discovery.
-  let cachedExe = findMoli(options.exePath);
-  const engine = () => cachedExe;
-  const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULTS.defaultTimeoutMs;
-  const maxChars = options.maxChars ?? DEFAULTS.maxChars;
-  const proxy = options.proxy ?? '';
-  const insecureTls = options.insecureTls ?? DEFAULTS.insecureTls;
+  const currentConfig = () => (typeof config?.get === 'function' ? config.get() : (config ?? {}));
+  const options = currentConfig();
+  // Mutable: a successful install or an updated `exePath` resolves a path this
+  // process can use at once, without waiting for a restart.
+  let lastExeOverride = options.exePath;
+  let cachedExe = findMoli(lastExeOverride);
+  const engine = () => {
+    const override = currentConfig().exePath;
+    if (override !== lastExeOverride || cachedExe === undefined) {
+      lastExeOverride = override;
+      cachedExe = findMoli(override);
+    }
+    return cachedExe;
+  };
+  const resolvedSearchUrls = (cfg) => parseSearchUrls(
+    (typeof cfg.searchUrls === 'string' && cfg.searchUrls.trim() !== '' ? cfg.searchUrls : '')
+      || process.env.MOLI_SEARCH_URLS
+      || process.env.MOLI_SEARCH_URL
+      || '',
+  );
 
   if (cachedExe === undefined) {
     ctx.logger?.warn?.('dsh-moli: moli not found; moli_probe can install it, or set config.exePath');
@@ -370,14 +409,22 @@ export function apply(ctx, config) {
           manualInstall: MANUAL_INSTALL,
         };
       }
+      const current = currentConfig();
+      const timeoutMs = args.timeoutMs ?? current.defaultTimeoutMs ?? DEFAULTS.defaultTimeoutMs;
+      const maxChars = current.maxChars ?? DEFAULTS.maxChars;
+      const insecureTls = current.insecureTls ?? DEFAULTS.insecureTls;
+      const proxy = typeof args.proxy === 'string' && args.proxy !== ''
+        ? args.proxy
+        : (current.proxy ?? '');
       // A per-call proxy wins over the plugin configuration, so one host behind a
       // different proxy does not require a reconfiguration.
-      return runFetch({
+      return runFetchAsync({
         exe,
-        args: { ...args, timeoutMs: args.timeoutMs ?? defaultTimeoutMs },
+        args: { ...args, timeoutMs },
         maxChars,
-        proxy: typeof args.proxy === 'string' && args.proxy !== '' ? args.proxy : proxy,
+        proxy,
         insecureTls,
+        signal: exec?.signal,
       });
     },
   });
@@ -409,20 +456,25 @@ export function apply(ctx, config) {
     // Installation downloads and executes code, so it must never overlap itself.
     isConcurrencySafe: args => args.action !== 'install',
     async execute(args, exec) {
+      const current = currentConfig();
+      const currentProxy = current.proxy ?? '';
+      const currentInsecureTls = current.insecureTls ?? DEFAULTS.insecureTls;
+      const searchProviders = resolvedSearchUrls(current).map(providerLabel);
       // An explicit install request is honoured even when an engine already
       // exists, so the action can also repair or upgrade an installation. Anything
       // else only inspects, because installing downloads and runs code.
       if (args.action === 'install') {
         const outcome = await installMoli({
-          exePath: options.exePath,
+          exePath: current.exePath,
           expectedSha256: args.expectedSha256,
-          timeoutMs: options.installTimeoutMs ?? 180000,
-          proxy: options.proxy,
+          timeoutMs: current.installTimeoutMs ?? 180000,
+          proxy: currentProxy,
           locate: findMoli,
-          candidates: moliCandidates(options.exePath),
+          candidates: moliCandidates(current.exePath),
           signal: exec?.signal,
         });
         if (outcome.ok === true) {
+          lastExeOverride = current.exePath;
           cachedExe = outcome.exe;
           ctx.logger?.info?.(`dsh-moli: installed ${String(outcome.version)} at ${String(outcome.exe)}`);
         }
@@ -434,12 +486,20 @@ export function apply(ctx, config) {
 
       const exe = engine();
       if (exe === undefined) {
-        return { installed: false, detail: 'moli not found. Re-run with action "install" to download it.', manualInstall: MANUAL_INSTALL };
+        return {
+          installed: false,
+          insecureTls: currentInsecureTls,
+          tlsVerification: currentInsecureTls ? 'disabled' : 'enabled',
+          proxy: currentProxy,
+          searchProviders,
+          detail: 'moli not found. Re-run with action "install" to download it.',
+          manualInstall: MANUAL_INSTALL,
+        };
       }
       // Probed through the configured proxy, so the reported HTTPS result describes
       // the path moli_fetch actually takes rather than a direct connection the
       // caller may not have.
-      const result = probe(exe, 'https://example.com', insecureTls, proxy);
+      const result = await probeAsync(exe, 'https://example.com', currentInsecureTls, currentProxy, exec?.signal);
       return {
         installed: true,
         exe: result.exe,
@@ -449,12 +509,91 @@ export function apply(ctx, config) {
         // restricted shell cannot reach the network while this path can, so the
         // caller should not read httpsOk as "this machine has internet".
         httpsOkScope: result.httpsOkScope,
+        insecureTls: result.insecureTls,
+        tlsVerification: result.tlsVerification,
+        proxy: currentProxy,
+        searchProviders,
         sandboxTlsBlock: result.sandboxTlsBlock,
         revocationBlock: result.revocationBlock,
         detail: result.detail,
       };
     },
   });
+
+  // ── DSH web_search provider (`ctx.web.registerSearchProvider`) ─────────
+  // Registers browser-backed search under id `moli` without adding a separate
+  // tool name, so `web_search` (when `DSH_WEB_SEARCH_PROVIDER=moli` or
+  // `web.searchProvider: moli`) inherits DSH's citation rendering and replay.
+  const moliSearchProvider = {
+    id: 'moli',
+    available() {
+      return engine() !== undefined;
+    },
+    async search(request, signal) {
+      if (signal?.aborted === true) {
+        throw Object.assign(new Error('Moli search aborted'), { code: 'WEB_ABORTED', cause: signal.reason });
+      }
+      const exe = engine();
+      if (exe === undefined) {
+        throw Object.assign(
+          new Error('moli was not found; run moli_probe with action "install" or set exePath'),
+          { code: 'WEB_PROVIDER_UNAVAILABLE' },
+        );
+      }
+      const current = currentConfig();
+      const urls = resolvedSearchUrls(current);
+      const proxy = (typeof current.proxy === 'string' && current.proxy.trim() !== '' ? current.proxy.trim() : '')
+        || process.env.MOLI_PROXY?.trim()
+        || process.env.HTTPS_PROXY?.trim()
+        || process.env.HTTP_PROXY?.trim()
+        || process.env.ALL_PROXY?.trim()
+        || '';
+      const insecureTls = current.insecureTls ?? DEFAULTS.insecureTls;
+      const timeoutMs = current.defaultTimeoutMs ?? DEFAULTS.defaultTimeoutMs;
+      const value = await runSearchAsync({
+        exe,
+        query: request.query,
+        limit: clampSearchLimit(request.maxResults, 10),
+        urls,
+        proxy,
+        insecureTls,
+        timeoutMs,
+        attemptTimeoutMs: 20000,
+        signal,
+      });
+      if (value.aborted === true || signal?.aborted === true) {
+        throw Object.assign(new Error('Moli search aborted'), { code: 'WEB_ABORTED', cause: signal?.reason });
+      }
+      if (value.ok !== true) {
+        const tried = Array.isArray(value.attempts) && value.attempts.length > 0
+          ? ` (${value.attempts.map(a => `${a.provider}: ${a.error}`).join('; ')})`
+          : '';
+        const hint = value.hint ? ` Next: ${value.hint}` : '';
+        throw Object.assign(
+          new Error(`${String(value.error ?? 'Moli search failed')}${tried}${hint}`),
+          { code: 'WEB_PROVIDER_ERROR' },
+        );
+      }
+      return {
+        sources: value.results.map(result => ({
+          url: String(result.url),
+          ...(typeof result.title === 'string' && result.title !== '' ? { title: result.title } : {}),
+          ...(typeof result.snippet === 'string' && result.snippet !== '' ? { snippet: result.snippet } : {}),
+        })),
+        truncated: false,
+      };
+    },
+  };
+  const registerSearch = (web) => {
+    if (!web || typeof web.registerSearchProvider !== 'function') return;
+    web.registerSearchProvider(moliSearchProvider);
+    ctx.logger?.info?.('dsh-moli: registered web search provider "moli"');
+  };
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['web'], (webCtx) => registerSearch(webCtx.web));
+  } else if (ctx.web) {
+    registerSearch(ctx.web);
+  }
 
   // ── engine lifecycle via the settings form ─────────────────────────────
   // The browser half's `plugins.bundle.config` form drives install/uninstall
@@ -487,6 +626,8 @@ export function apply(ctx, config) {
     });
   const syncEngineState = async (settings, current) => {
     const exe = findMoli(current.exePath);
+    lastExeOverride = current.exePath;
+    cachedExe = exe;
     const state = exe === undefined ? 'missing' : 'installed';
     const version = exe === undefined ? '' : (moliVersion(exe) ?? '');
     if (current.engineState === state && current.engineVersion === version) return;

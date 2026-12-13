@@ -14,10 +14,10 @@
  */
 import { Plugin } from '@opencode/plugin'
 import { MANUAL_INSTALL, installMoli } from './lib/install.js'
-import { findMoli, moliCandidates, probe, runFetch } from './lib/moli.js'
-import { clampSearchLimit, parseSearchUrls, providerLabel, runSearch } from './lib/search.js'
+import { findMoli, moliCandidates, probeAsync, runFetchAsync } from './lib/moli.js'
+import { clampSearchLimit, parseSearchUrls, providerLabel, runSearchAsync } from './lib/search.js'
 
-const SERVER_VERSION = '3.2.0'
+const SERVER_VERSION = '3.2.1'
 
 const DEFAULTS = {
   defaultTimeoutMs: 30000,
@@ -25,10 +25,9 @@ const DEFAULTS = {
   maxChars: 200000,
   installTimeoutMs: 180000,
   searchLimit: 10,
-  // Same default as the DSH plugin: behind a filtering proxy Schannel cannot
-  // reach the revocation responder, so certificate checks fail on ordinary
-  // sites. Set insecureTls: false to enforce them on a healthy network.
-  insecureTls: true,
+  // Enforce TLS verification by default; set insecureTls: true only behind a
+  // filtering proxy that blocks CRL/OCSP responders.
+  insecureTls: false,
 }
 
 function positiveInteger(value, fallback) {
@@ -129,6 +128,7 @@ const FETCH_INPUT_SCHEMA = {
     noCss: { type: 'boolean', description: 'Disable page-authored CSS.' },
     resources: { type: 'boolean', description: 'Also fetch images, fonts, audio, video, and text tracks.' },
     withFrames: { type: 'boolean', description: 'Include subframes in the output.' },
+    stripHidden: { type: 'boolean', description: 'Remove hidden DOM elements before extracting text/markdown or selector matches. Defaults to true for text dumps and selector.' },
     insecureTls: { type: 'boolean', description: 'Skip TLS host verification for this call.' },
     proxy: { type: 'string', description: 'Forward proxy for this call. Loopback URLs always bypass it.' },
     profileDir: { type: 'string', description: 'Moli profile directory carrying imported cookies or storage.' },
@@ -188,9 +188,10 @@ function renderFetchValue(value) {
     else if (value.possiblyUnreachable === true) lines.push('Cause: the host did not answer in time; it may be blocked, or the page may simply be slow.')
     else if (value.conditionTimedOut === true) lines.push('Cause: the page loaded, but the wait condition never became true — this is not a network problem.')
     if (typeof value.hint === 'string' && value.hint !== '') lines.push(`Next: ${value.hint}`)
-    if (value.httpError === true && value.kind === 'binary' && typeof value.path === 'string') {
+    if (value.httpError === true && typeof value.path === 'string') {
       lines.push(`The error page was still written to ${value.path} (${String(value.bytes)} bytes).`)
     } else if (value.httpError === true && typeof value.content === 'string' && value.content !== '') {
+      if (typeof value.note === 'string' && value.note !== '') lines.push('', value.note)
       lines.push('', 'The server\'s response body:', '', value.content)
     } else if (typeof value.selector === 'string') {
       lines.push(`Selector: ${JSON.stringify(value.selector)}`
@@ -209,7 +210,11 @@ function renderFetchValue(value) {
     parts.push(`Selector ${JSON.stringify(value.selector)} matched ${String(value.matched)} element(s).`)
   }
   if (typeof value.note === 'string' && value.note !== '') parts.push(value.note)
-  parts.push(String(value.content ?? ''))
+  if (typeof value.path === 'string') {
+    parts.push(`Output written to ${value.path} (${String(value.bytes)} bytes). Read that file to inspect it.`)
+  } else {
+    parts.push(String(value.content ?? ''))
+  }
   return parts.join('\n\n')
 }
 
@@ -235,6 +240,9 @@ function renderProbeValue(value) {
   const lines = [
     `${String(value.version).startsWith('moli') ? String(value.version) : `moli ${String(value.version)}`} at ${String(value.exe)}`,
     value.httpsOk === true ? 'HTTPS fetch works from this process.' : `HTTPS fetch failed: ${String(value.detail)}`,
+    value.insecureTls === true
+      ? 'TLS verification: disabled (insecureTls=true).'
+      : 'TLS verification: enabled.',
   ]
   // Which providers a search will try, and whether that path goes through a proxy,
   // is the part of the setup a failing search depends on -- so the probe states
@@ -244,7 +252,9 @@ function renderProbeValue(value) {
   }
   lines.push(`Proxy: ${typeof value.proxy === 'string' && value.proxy !== '' ? value.proxy : 'not configured (direct)'}`)
   if (value.revocationBlock === true) {
-    lines.push('The certificate-revocation responder is unreachable through this network; insecureTls already relaxes that check.')
+    lines.push(value.insecureTls === true
+      ? 'The certificate-revocation responder is unreachable through this network; insecureTls is enabled and passes the no-verify flag.'
+      : 'The certificate-revocation responder is unreachable through this network; set insecureTls: true (or MOLI_INSECURE_TLS=1) if a filtering proxy blocks CRL/OCSP checks.')
   }
   return lines.join('\n')
 }
@@ -265,26 +275,27 @@ export default Plugin.define({
       insecureTls: typeof args.insecureTls === 'boolean' ? args.insecureTls : config.insecureTls,
     })
 
-    const executeFetch = (args) => {
+    const executeFetch = (args, signal) => {
       const exe = engine()
-      if (exe === undefined) return missingEngine()
+      if (exe === undefined) return Promise.resolve(missingEngine())
       const settings = policy(args)
-      return runFetch({
+      return runFetchAsync({
         exe,
         args: { ...args, timeoutMs: settings.timeoutMs },
         maxChars: settings.maxChars,
         proxy: settings.proxy,
         insecureTls: settings.insecureTls,
+        signal,
       })
     }
 
     const executeSearch = (query, args = {}, signal) => {
       const exe = engine()
-      if (exe === undefined) return missingEngine()
+      if (exe === undefined) return Promise.resolve(missingEngine())
       const settings = policy(args)
       // Provider order, the relevance guard, and redirect decoding come from the
       // shared search core, so this adapter answers exactly like the Codex one.
-      return runSearch({
+      return runSearchAsync({
         exe,
         query,
         limit: clampSearchLimit(args.limit, config.searchLimit),
@@ -293,6 +304,7 @@ export default Plugin.define({
         insecureTls: settings.insecureTls,
         timeoutMs: settings.timeoutMs,
         attemptTimeoutMs: config.searchAttemptTimeoutMs,
+        signal,
         isAborted: () => signal?.aborted === true,
       })
     }
@@ -306,7 +318,7 @@ export default Plugin.define({
         name: 'Moli (local browser)',
         async execute(input, context) {
           if (context.signal.aborted) return []
-          const value = executeSearch(input.query, {}, context.signal)
+          const value = await executeSearch(input.query, {}, context.signal)
           if (value.ok !== true) {
             console.error(`[opencode-moli] websearch failed: ${String(value.error)}`)
             return []
@@ -334,8 +346,8 @@ export default Plugin.define({
         description: 'Fetch a URL with the local Moli headless browser and return rendered Markdown, HTML, a semantic tree, a JSON envelope, a CSS-selector match, or a JavaScript expression result. Use it for pages that need real rendering; prefer the built-in webfetch for plain text. Screenshot and PDF dumps need writeTo.',
         input: FETCH_INPUT_SCHEMA,
         options: { namespace: 'moli', codemode: true },
-        async execute(input) {
-          return { content: renderFetchValue(executeFetch(input)) }
+        async execute(input, context) {
+          return { content: renderFetchValue(await executeFetch(input, context?.signal)) }
         },
       })
       editor.add({
@@ -343,8 +355,8 @@ export default Plugin.define({
         description: 'Render a page with Moli and write a screenshot or PDF to an explicit absolute path.',
         input: CAPTURE_INPUT_SCHEMA,
         options: { namespace: 'moli', codemode: true },
-        async execute(input) {
-          return { content: renderFetchValue(executeFetch(input)) }
+        async execute(input, context) {
+          return { content: renderFetchValue(await executeFetch(input, context?.signal)) }
         },
       })
       editor.add({
@@ -352,7 +364,7 @@ export default Plugin.define({
         description: 'Report the local Moli executable, version, and whether HTTPS fetching works, or install the official Moli release with action "install".',
         input: PROBE_INPUT_SCHEMA,
         options: { namespace: 'moli', codemode: true },
-        async execute(input) {
+        async execute(input, context) {
           if (input.action === 'install') {
             const outcome = await installMoli({
               exePath: config.exePath,
@@ -361,6 +373,7 @@ export default Plugin.define({
               proxy: config.proxy,
               locate: findMoli,
               candidates: moliCandidates(config.exePath),
+              signal: context?.signal,
             })
             if (outcome.ok === true) cachedExe = outcome.exe
             return { content: renderProbeValue({ ...outcome, installed: outcome.ok === true }) }
@@ -378,13 +391,15 @@ export default Plugin.define({
           }
           // Probed through the configured proxy, so the reported HTTPS result
           // describes the path search and fetch actually take.
-          const result = probe(exe, 'https://example.com', config.insecureTls, config.proxy)
+          const result = await probeAsync(exe, 'https://example.com', config.insecureTls, config.proxy, context?.signal)
           return {
             content: renderProbeValue({
               installed: true,
               exe: result.exe,
               version: result.version,
               httpsOk: result.httpsOk,
+              insecureTls: result.insecureTls,
+              tlsVerification: result.tlsVerification,
               detail: result.detail,
               revocationBlock: result.revocationBlock,
               searchProviders: config.searchUrls.map(providerLabel),

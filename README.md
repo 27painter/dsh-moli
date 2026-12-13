@@ -28,7 +28,7 @@ For plain articles, APIs, and static HTML, the host's normal `web_fetch` is ligh
 
 | Adapter | Adds |
 |---|---|
-| DSH | `moli_fetch`, `moli_probe` |
+| DSH | `moli_fetch`, `moli_probe`, plus keyless `web_search` provider `moli` |
 | Codex | `moli_search`, `moli_fetch`, `moli_capture`, `moli_probe` |
 | OpenCode | keyless `websearch` provider plus `moli_fetch`, `moli_capture`, `moli_probe` |
 
@@ -46,14 +46,12 @@ how each host represents a capability, not in what the plugin can do:
   read-only one. DSH's tool contract has no such annotation (only `isConcurrencySafe`), so a second
   name would add a second schema and a second choice for the model while granting nothing.
 - **Search belongs to the host on DSH.** DSH provides its own `web_search` tool over a pluggable
-  provider seam (`ctx.web.registerSearchProvider`). A browser-backed search is a provider there,
-  selected from the settings page or `DSH_WEB_SEARCH_PROVIDER`, and it inherits citation rendering,
-  cancellation, error codes, and session replay from the host. A separate `moli_search` tool would
-  give the model two search entry points and bypass those. Codex has no such seam, so the capability
-  is a tool there (`moli_search`); OpenCode's seam is a websearch provider, which is what it
-  registers.
-
-A Moli-backed DSH search provider is not part of this release.
+  provider seam (`ctx.web.registerSearchProvider`). This plugin registers the keyless `moli`
+  provider there — selected with `DSH_WEB_SEARCH_PROVIDER=moli` or `web.searchProvider: moli` in the
+  profile — so `web_search` inherits citation rendering, cancellation, error codes, and session
+  replay from the host without adding a duplicate `moli_search` tool. Codex has no such seam, so
+  the capability is a tool there (`moli_search`); OpenCode's seam is a websearch provider, which is
+  what it registers.
 
 ## Install
 
@@ -110,14 +108,14 @@ Codex plugin: [Awesome Codex Plugins](https://github.com/hashgraph-online/awesom
 #### OpenCode
 
 ```powershell
-opencode plugin add opencode-moli@3.2.0
+opencode plugin add opencode-moli@3.2.1
 ```
 
 Or add it to `opencode.json` / `opencode.jsonc`:
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.0"]
+  "plugins": ["opencode-moli@3.2.1"]
 }
 ```
 
@@ -139,6 +137,9 @@ In Codex, `moli_search` also provides browser-backed search:
 moli_search query="current Rust release"
 ```
 
+In DSH, set `DSH_WEB_SEARCH_PROVIDER=moli` (or configure `searchProvider: moli` on the `web` row in
+your profile) so the built-in `web_search` tool searches via the local Moli browser without an API key.
+
 In OpenCode, the plugin registers `moli` as a `websearch` provider, so the built-in `websearch` tool
 works without a separate search API key.
 
@@ -147,7 +148,7 @@ works without a separate search API key.
 `moli_fetch` supports:
 
 ```text
-url, dump, writeTo, selector, eval, scroll, wait,
+url, dump, writeTo, selector, eval, scroll, stripHidden, wait,
 waitSelector, waitScript, waitResponseUrl, waitResponseJson, delayMs,
 timeoutMs, maxChars, headers, userAgent, layout, scrollbars, noJs,
 noCss, resources, withFrames, insecureTls, failOnHttpError,
@@ -169,6 +170,13 @@ moli_fetch url=https://example.com/missing failOnHttpError=true
 `writeTo` creates missing parent directories, so the screenshot or PDF path does not have to exist
 in advance. The call fails only when the path is an existing directory or the directory cannot be
 created.
+
+All text output paths (`dump`, `selector`, `eval`, and `failOnHttpError` error bodies) share the same
+`maxChars` and `writeTo` contract: `writeTo` saves the full text to disk, inline output above
+`maxChars` keeps the head and tail with `truncated: true`, and `failOnHttpError` error bodies default
+to an 8,000-character inline cap unless overridden by `maxChars` or `writeTo`. `stripHidden` defaults
+to `true` for text dumps and `selector`, skipping `hidden`, `aria-hidden="true"`, `display: none`,
+and `visibility: hidden` elements; pass `stripHidden: false` to include them.
 
 ### Use `selector` for lists
 
@@ -209,7 +217,8 @@ DSH configuration is optional and lives in the profile patch layer:
         defaultTimeoutMs: 30000
         maxChars: 200000
         proxy: 'http://127.0.0.1:7890'
-        insecureTls: true
+        insecureTls: false
+        searchUrls: 'https://html.duckduckgo.com/html/?q={query}|https://www.baidu.com/s?wd={query}'
 ```
 
 The same fields are editable from the DSH plugin settings page.
@@ -244,10 +253,11 @@ variables. See [`plugins/opencode-moli/README.md`](plugins/opencode-moli/README.
 
 ## Search
 
-Codex's `moli_search` and the OpenCode `moli` websearch provider render one of the configured public
-result pages with Moli and extract the ordinary result links. Providers are tried in order:
-DuckDuckGo HTML, Baidu, Bing, Brave. Searches wait for `domcontentloaded`; in testing DuckDuckGo HTML
-returned ten results in about 1.0–1.2 seconds.
+DSH's `moli` search provider (`ctx.web.registerSearchProvider`), Codex's `moli_search`, and the
+OpenCode `moli` websearch provider all use the shared search core to render public result pages with
+Moli and extract ordinary result links. Providers are tried in order: DuckDuckGo HTML, Baidu, Bing,
+Brave. Searches wait for `domcontentloaded`; in testing DuckDuckGo HTML returned ten results in about
+1.0–1.2 seconds.
 
 Results are validated for relevance before they are accepted. When none of the titles, URLs, or
 snippets contains a query term, the attempt counts as invalid — that is what a mixed-up intermediate
@@ -276,8 +286,8 @@ when the engine is installed elsewhere.
 
 - Moli is not bundled with any npm package.
 - Moli's CDP/WebDriver server and session-import commands are not exposed.
-- A normal fetch cannot be cancelled mid-flight; engine installation runs asynchronously.
-- `insecureTls` defaults to `true` for filtering proxies. Set it to `false` on a healthy network.
+- Mid-flight cancellation uses `AbortSignal` (supported on DSH, OpenCode, and MCP `notifications/cancelled` in Codex).
+- `insecureTls` defaults to `false` across all adapters (`moli_probe` reports TLS verification status). Set it to `true` only behind a filtering proxy that blocks CRL/OCSP checks.
 - Use `failOnHttpError=true` when a 4xx/5xx response must be reported as a failure.
 - DSH sandbox HTTPS may require `danger-full-access` on affected Windows configurations.
 - `writeTo` artifact calls are serialized.
@@ -303,19 +313,20 @@ Local execution, network, proxy, cookie, TLS, and installer boundaries are docum
 
 ## Versions
 
-### 3.2.0
+### 3.2.1
 
-Search defaults to DuckDuckGo HTML → Baidu → Bing → Brave and waits for `domcontentloaded`. A
-provider whose results share no term with the query is treated as an invalid attempt so the next
-one is tried; when all providers fail, the call returns `ok: false` with per-provider `attempts`.
-The proxy flag is placed before the `--` separator, so `MOLI_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`,
-`ALL_PROXY`, and the per-call `proxy` option now reach fetch, search, capture, and probe. `writeTo`
-creates missing parent directories, and `moli_probe` reports the configured search providers and
-proxy state.
+Unified text output clamping and `writeTo` across `dump`, `selector`, `eval`, and `failOnHttpError`
+error bodies (capping inline error bodies at 8,000 characters by default). Registered the keyless
+`moli` search provider on DSH via `ctx.web.registerSearchProvider` (`DSH_WEB_SEARCH_PROVIDER=moli`
+or `web.searchProvider: moli`) without adding extra tool names. Added `stripHidden` (defaulting to
+`true` for text dumps and `selector`), mid-flight cancellation via `AbortSignal` (including Codex
+MCP `notifications/cancelled`), and switched `insecureTls` default to `false` with TLS status
+reported in `moli_probe`.
 
 <details>
 <summary>Earlier releases</summary>
 
+- **3.2.0** — Search defaults to DuckDuckGo HTML → Baidu → Bing → Brave (`domcontentloaded`), relevance guard rejecting unrelated provider pages, proxy flag placed before `--`, `writeTo` creating missing parent directories, and `moli_probe` reporting search providers and proxy state.
 - **3.1.0** — native OpenCode V2 adapter, including keyless websearch, `moli_fetch`, `moli_capture`, and `moli_probe`. DSH and Codex tool contracts are unchanged.
 - **2.1.1** — Codex directory metadata, security files, pinned Actions, and HOL scanner workflow.
 - **2.1.0** — Codex MCP adapter with search, fetch, capture, and probe tools.

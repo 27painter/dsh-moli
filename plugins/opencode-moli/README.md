@@ -33,14 +33,14 @@ The build copies the shared `lib/moli.js`, `lib/install.js`, and `lib/search.js`
 Install the published package with OpenCode's package manager:
 
 ```powershell
-opencode plugin add opencode-moli@3.2.0
+opencode plugin add opencode-moli@3.2.1
 ```
 
 Equivalently, add the package to `opencode.json` or `opencode.jsonc`:
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.0"]
+  "plugins": ["opencode-moli@3.2.1"]
 }
 ```
 
@@ -83,7 +83,7 @@ The object form passes plugin options:
 | `searchAttemptTimeoutMs` | `20000` | Deadline for each fallback provider |
 | `defaultTimeoutMs` | `30000` | Default page-readiness timeout |
 | `maxChars` | `200000` | Inline text truncation budget |
-| `insecureTls` | `true` | Skip TLS host verification. The repository's default assumes a filtering proxy that cannot reach the certificate-revocation responder; set `false` on a healthy network. |
+| `insecureTls` | `false` | Skip TLS host verification. Disabled by default; set `true` behind a filtering proxy that cannot reach the certificate-revocation responder (`CRYPT_E_REVOCATION_OFFLINE`). |
 | `installTimeoutMs` | `180000` | Deadline for `moli_probe action="install"` |
 
 Environment variables with the same names as the Codex adapter are also read:

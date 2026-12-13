@@ -13,7 +13,7 @@
  *
  * @module dsh-moli/lib/moli
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -31,6 +31,9 @@ const TEXT_DUMPS = new Set([undefined, 'html', 'markdown', 'json', 'semantic_tre
 /** Accepted `--wait` lifecycle stages. */
 const WAIT_STAGES = new Set(['domcontentloaded', 'load', 'networkidle', 'domstable', 'done']);
 
+/** Default maximum characters for inline HTTP error bodies under `failOnHttpError`. */
+export const DEFAULT_ERROR_BODY_MAX_CHARS = 8000;
+
 /**
  * The exit code the engine uses for "the final main-document status was >= 400".
  * Its help states it for `--fail` and `--fail-with-body`; treating it specially is
@@ -43,6 +46,82 @@ const SCROLL_TOKENS = {
   top: '0',
   bottom: 'document.documentElement.scrollHeight',
 };
+
+/**
+ * Single exit for all text output paths (`dump`, `selector`, `eval`, and error bodies).
+ *
+ * When `writeTo` is supplied, the complete output is always written to disk even if
+ * it fits within `maxChars`. Otherwise inline text exceeding `maxChars` is clamped
+ * keeping the head (60%) and tail (40%) with an omitted-character marker, strictly
+ * within `maxChars` characters.
+ *
+ * @param options - `text`, optional `rawBytes`, `maxChars`, and optional `writeTo`.
+ * @returns normalized text output metadata or a file-write error.
+ */
+export function clampOutput({ text, rawBytes, maxChars, writeTo }) {
+  const buf = rawBytes ?? Buffer.from(text, 'utf8');
+  const chars = text.length;
+  const bytes = buf.length;
+  if (typeof writeTo === 'string' && writeTo !== '') {
+    const writeFailure = writeOutput(writeTo, buf);
+    if (writeFailure !== undefined) return { ok: false, error: writeFailure };
+    return {
+      ok: true,
+      path: writeTo,
+      chars,
+      bytes,
+      truncated: false,
+      note: 'Full output saved to file; read it for the complete text.',
+    };
+  }
+  const truncated = typeof maxChars === 'number' && maxChars > 0 && text.length > maxChars;
+  if (!truncated) {
+    return { ok: true, content: text, chars, bytes, truncated: false };
+  }
+  const estMarkLen = `\n\n… [dsh-moli] ${String(text.length)} characters omitted …\n\n`.length;
+  if (maxChars >= estMarkLen + 20) {
+    const budget = maxChars - estMarkLen;
+    const headLen = Math.ceil(budget * 0.6);
+    const tailLen = budget - headLen;
+    const omitted = text.length - budget;
+    const mark = `\n\n… [dsh-moli] ${String(omitted)} characters omitted …\n\n`;
+    const content = text.slice(0, headLen) + mark + text.slice(text.length - tailLen);
+    const note = `Truncated to fit maxChars: the first ${String(headLen)} and the last ${String(tailLen)} of ${String(text.length)} characters are shown, with ${String(omitted)} omitted in the middle. Pass writeTo to keep all ${String(text.length)}.`;
+    return { ok: true, content, chars, bytes, truncated: true, omitted, note };
+  }
+  const content = text.slice(0, maxChars);
+  const omitted = text.length - content.length;
+  const note = `Truncated to fit maxChars: the first ${String(content.length)} of ${String(text.length)} characters are shown, with ${String(omitted)} omitted. Pass writeTo to keep all ${String(text.length)}.`;
+  return { ok: true, content, chars, bytes, truncated: true, omitted, note };
+}
+
+/** DOM cleanup statements that remove hidden elements before text/markdown extraction. */
+const STRIP_HIDDEN_BODY = `const isHidden = el => {
+      if (el.hasAttribute('hidden') || (el.getAttribute('aria-hidden') ?? '').toLowerCase() === 'true') return true;
+      const style = el.getAttribute('style') ?? '';
+      if (/display\\s*:\\s*none|visibility\\s*:\\s*(hidden|collapse)/i.test(style)) return true;
+      try {
+        const cs = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return true;
+      } catch {}
+      return false;
+    };
+    const skip = new Set(['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE']);
+    const hiddenNodes = [];
+    for (const el of document.querySelectorAll('*')) {
+      if (!skip.has((el.tagName ?? '').toUpperCase()) && isHidden(el)) hiddenNodes.push(el);
+    }
+    for (const el of hiddenNodes) el.remove();`;
+
+/**
+ * Build the expression that strips hidden DOM elements (`hidden`, `aria-hidden="true"`,
+ * `display: none`, `visibility: hidden|collapse`) before a dump captures the page.
+ *
+ * @returns a self-contained JavaScript IIFE.
+ */
+export function stripHiddenScript() {
+  return `(() => {\n    ${STRIP_HIDDEN_BODY}\n  })()`;
+}
 
 /**
  * Build the expression that returns the text of the elements a CSS selector matches.
@@ -64,14 +143,16 @@ const SCROLL_TOKENS = {
  * selector that is not on the page, and telling them so is the whole point.
  *
  * @param selector - a CSS selector.
+ * @param stripHidden - remove hidden elements before reading selector matches.
  * @returns a JavaScript expression, or undefined when no selector was given.
  */
-export function selectorScript(selector) {
+export function selectorScript(selector, stripHidden = false) {
   if (typeof selector !== 'string' || selector.trim() === '') return undefined;
   // JSON.stringify quotes the selector safely for embedding; a selector is data, not
   // code, and must never be spliced into the expression raw.
   const quoted = JSON.stringify(selector);
-  return `(() => {
+  const stripBlock = stripHidden === true ? `\n    ${STRIP_HIDDEN_BODY}` : '';
+  return `(() => {${stripBlock}
     const nodes = [...document.querySelectorAll(${quoted})];
     // Fall back to textContent when innerText is EMPTY, not merely absent.
     // \`??\` treats an empty string as a value, so a page whose layout has not been
@@ -172,10 +253,11 @@ export function scrollScript(scroll) {
  * @param selector - the caller's CSS selector, if any.
  * @returns the expression to pass, or undefined to let the engine decide.
  */
-export function combineEval(evalExpression, scroll, hasDump = false, selector = undefined) {
+export function combineEval(evalExpression, scroll, hasDump = false, selector = undefined, stripHidden = false) {
   const move = scrollScript(scroll);
-  const read = selectorScript(selector);
+  const read = selectorScript(selector, stripHidden === true);
   const caller = evalExpression === undefined || evalExpression === '' ? undefined : evalExpression;
+  const strip = stripHidden === true && read === undefined ? stripHiddenScript() : undefined;
 
   // A selector is a read, so it replaces the caller's expression rather than being
   // chained with it; `buildArgs` rejects the two together, so only one is ever set.
@@ -183,14 +265,17 @@ export function combineEval(evalExpression, scroll, hasDump = false, selector = 
   // wrapped so its value is what the engine reports.
   const body = read !== undefined ? { code: read, wrapped: true } : (caller === undefined ? undefined : { code: caller, wrapped: false });
 
-  if (move === undefined) return body === undefined ? undefined : body.code;
   if (body === undefined) {
-    // No read at all: keep the scroll only when a dump will produce the output.
-    return hasDump ? move : undefined;
+    // No read at all: keep scroll / stripHidden only when a dump will produce the output.
+    if (!hasDump) return undefined;
+    const prelude = [move, strip].filter(part => part !== undefined);
+    return prelude.length === 0 ? undefined : prelude.join('; ');
   }
+  if (move === undefined && strip === undefined) return body.code;
   // The read goes last so its value is the one the engine reports; losing it would
   // contradict the documented `eval` behaviour.
-  return `${move}; ${body.wrapped ? body.code : `(() => (${body.code}))()`}`;
+  const parts = [move, strip, body.wrapped ? body.code : `(() => (${body.code}))()`].filter(part => part !== undefined);
+  return parts.join('; ');
 }
 
 /**
@@ -412,6 +497,152 @@ export function runOnce(options) {
 }
 
 /**
+ * Kill a child process and everything it spawned.
+ *
+ * @param child - the direct child process.
+ * @param signal - SIGTERM or SIGKILL (POSIX only; Windows always force-kills).
+ */
+function killTree(child, signal) {
+  if (child === undefined || child.pid === undefined) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 10000 });
+    } catch { /* best effort */ }
+    try { child.kill(); } catch { /* best effort */ }
+    return;
+  }
+  try { process.kill(-child.pid, signal); } catch { /* best effort */ }
+  try { child.kill(signal); } catch { /* best effort */ }
+}
+
+/**
+ * Run one `moli` invocation asynchronously, honouring `AbortSignal` mid-flight.
+ *
+ * Uses temp files instead of inherited pipes (same Windows sandbox discipline as
+ * {@link runOnce}) while keeping the Node event loop unblocked so cancellation
+ * signals kill the engine immediately.
+ *
+ * @param options - executable path, complete argv tail, timeouts, and optional `signal`.
+ * @returns the settled outcome; never throws for a non-zero exit.
+ */
+export function runOnceAsync(options) {
+  if (options.signal?.aborted === true) {
+    return Promise.resolve({
+      status: null,
+      stdout: Buffer.alloc(0),
+      stderr: '',
+      aborted: true,
+      spawnError: 'aborted',
+    });
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-moli-'));
+  const outPath = join(dir, 'stdout.bin');
+  const errPath = join(dir, 'stderr.txt');
+  let outFd;
+  let errFd;
+  let timer;
+  let killer;
+  let child;
+  let settled = false;
+  let aborted = false;
+  let timedOut = false;
+  let onAbort;
+
+  const cleanupDir = () => {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* best effort */ }
+  };
+
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+
+  const settle = value => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    if (killer !== undefined) clearTimeout(killer);
+    if (onAbort !== undefined && options.signal !== undefined && options.signal !== null) {
+      options.signal.removeEventListener('abort', onAbort);
+    }
+    if (child !== undefined) child.removeAllListeners();
+    if (outFd !== undefined) closeSync(outFd);
+    if (errFd !== undefined) closeSync(errFd);
+    outFd = undefined;
+    errFd = undefined;
+    const stdout = existsSync(outPath) ? readFileSync(outPath) : Buffer.alloc(0);
+    const stderrText = existsSync(errPath) ? readFileSync(errPath, 'utf8') : '';
+    cleanupDir();
+    const failed = value.spawnError !== undefined;
+    resolve({
+      status: (aborted || timedOut || failed) ? null : (value.status === undefined ? null : value.status),
+      stdout,
+      stderr: condense(stderrText),
+      aborted,
+      spawnError: value.spawnError,
+    });
+  };
+
+  try {
+    outFd = openSync(outPath, 'w');
+    errFd = openSync(errPath, 'w');
+  } catch (error) {
+    cleanupDir();
+    resolve({
+      status: null,
+      stdout: Buffer.alloc(0),
+      stderr: '',
+      aborted: false,
+      spawnError: `open failed: ${error.message}`,
+    });
+    return promise;
+  }
+
+  try {
+    child = spawn(options.exe, options.args, {
+      stdio: ['ignore', outFd, errFd],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+  } catch (error) {
+    settle({ status: null, spawnError: `${error.code ?? 'spawn failed'}: ${error.message}` });
+    return promise;
+  }
+
+  child.once('error', error => settle({
+    status: null,
+    spawnError: `${error.code ?? 'spawn failed'}: ${error.message}`,
+  }));
+  child.once('close', code => settle({ status: code }));
+
+  const timeoutMs = options.spawnTimeoutMs ?? (options.timeoutMs === undefined ? 60000 : options.timeoutMs + 30000);
+  if (timeoutMs !== undefined) {
+    timer = setTimeout(() => {
+      if (settled || child === undefined) return;
+      timedOut = true;
+      killTree(child, 'SIGTERM');
+      killer = setTimeout(() => {
+        if (!settled && child !== undefined) killTree(child, 'SIGKILL');
+      }, 2000);
+      killer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  if (options.signal !== undefined && options.signal !== null) {
+    onAbort = () => {
+      aborted = true;
+      if (!settled && child !== undefined) killTree(child, 'SIGKILL');
+    };
+    if (options.signal.aborted === true) {
+      onAbort();
+    } else {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  return promise;
+}
+
+/**
  * Run one `moli fetch` and return its stdout as bytes plus its stderr as text.
  *
  * The timeout is spliced in *before* the caller's options. Appending it would
@@ -422,12 +653,32 @@ export function runOnce(options) {
  * @param options - executable path, argv tail, timeout, and optional proxy.
  * @returns the settled outcome; never throws for a non-zero exit.
  */
-export function fetchOnce(options) {
+function buildFetchPrelude(options) {
   const prelude = options.timeoutMs === undefined ? [] : ['-t', String(options.timeoutMs)];
-  const argv = options.args.length > 0 && options.args[0] === 'fetch'
+  return options.args.length > 0 && options.args[0] === 'fetch'
     ? [options.args[0], ...prelude, ...options.args.slice(1)]
     : [...options.args, ...prelude];
+}
+
+export function fetchOnce(options) {
+  const argv = buildFetchPrelude(options);
   return runOnce({
+    ...options,
+    args: argv,
+    timeoutMs: undefined,
+    spawnTimeoutMs: options.timeoutMs === undefined ? undefined : options.timeoutMs + 30000,
+  });
+}
+
+/**
+ * Asynchronous counterpart of {@link fetchOnce}, forwarding `options.signal`.
+ *
+ * @param options - executable path, argv tail, timeout, optional proxy, and `signal`.
+ * @returns promise resolving to the settled engine outcome.
+ */
+export function fetchOnceAsync(options) {
+  const argv = buildFetchPrelude(options);
+  return runOnceAsync({
     ...options,
     args: argv,
     timeoutMs: undefined,
@@ -478,10 +729,16 @@ export function buildArgs(args) {
   // Screenshots and PDFs silently produce nothing without the layout renderer.
   if (needsLayout) argv.push('--layout');
   if (args.scrollbars === true) argv.push('--scrollbars');
-  // `scroll` and `selector` ride along in the same expression: the engine takes a
+  // `scroll`, `stripHidden`, and `selector` ride along in the same expression: the engine takes a
   // single `--eval`. `hasDump` matters -- see combineEval -- because with a dump the
   // expression exists only for its side effect, and without one it becomes the output.
-  const evaluation = combineEval(args.eval, args.scroll, args.dump !== undefined, args.selector);
+  const evaluation = combineEval(
+    args.eval,
+    args.scroll,
+    args.dump !== undefined,
+    args.selector,
+    args.stripHidden === true && !BINARY_DUMPS.has(args.dump),
+  );
   if (evaluation !== undefined) argv.push('--eval', evaluation);
   if (args.wait !== undefined && args.wait !== '') argv.push('--wait', args.wait);
   if (args.waitSelector !== undefined && args.waitSelector !== '') argv.push('--wait-selector', args.waitSelector);
@@ -511,15 +768,12 @@ export function buildArgs(args) {
 }
 
 /**
- * Execute one `moli fetch` request and materialize its result.
- *
- * Ordinary failures come back as `ok: false` values so the model can react; only
- * a malformed request throws.
+ * Validate fetch arguments, resolve defaults, and compute the engine argv before spawning.
  *
  * @param options - resolved executable, validated arguments, and output policy.
- * @returns the canonical tool value.
+ * @returns either `{ immediate }` (validation error) or `{ args, argv, timeoutMs, isBinary, options }`.
  */
-export function runFetch(options) {
+function prepareFetch(options) {
   // The configured no-verify default applies only when the call stays silent;
   // an explicit false still means "verify fully".
   const baseArgs = options.insecureTls === true && options.args.insecureTls === undefined
@@ -529,45 +783,57 @@ export function runFetch(options) {
   // then the environment) and arrives as `options.proxy`. Folding it into the
   // argument set is what lets `buildArgs` put the flag on the flag side of the `--`
   // separator; appending it to the finished argv is the bug this release fixes.
-  const args = options.proxy === undefined || options.proxy === ''
+  const withProxy = options.proxy === undefined || options.proxy === ''
     ? baseArgs
     : { ...baseArgs, proxy: String(options.proxy) };
+  const isBinary = BINARY_DUMPS.has(withProxy.dump);
+  const hasSelector = typeof withProxy.selector === 'string' && withProxy.selector.trim() !== '';
+  const hasTextDump = withProxy.dump !== undefined && TEXT_DUMPS.has(withProxy.dump);
+  const stripHidden = isBinary
+    ? false
+    : (withProxy.stripHidden ?? (hasTextDump || hasSelector ? (options.stripHidden ?? true) : false));
+  const args = { ...withProxy, stripHidden };
   // `selector` replaces the whole-page output, so combining it with either reader is a
   // call that cannot do what it says: one of the two would be silently ignored. That
   // is the failure mode this plugin keeps having to fix, so it is refused up front and
   // as a structured result, the same way a binary dump with no writeTo is.
-  if (typeof args.selector === 'string' && args.selector.trim() !== '') {
+  if (hasSelector) {
     if (args.dump !== undefined) {
       return {
-        ok: false,
-        url: args.url,
-        selector: args.selector,
-        error: '`selector` and `dump` cannot be combined: a selector returns one container\'s text and a dump returns the whole page, so one of them could only be ignored',
-        hint: 'Use `selector` to read part of the page, or `dump` to read all of it.',
+        immediate: {
+          ok: false,
+          url: args.url,
+          selector: args.selector,
+          error: '`selector` and `dump` cannot be combined: a selector returns one container\'s text and a dump returns the whole page, so one of them could only be ignored',
+          hint: 'Use `selector` to read part of the page, or `dump` to read all of it.',
+        },
       };
     }
     if (args.eval !== undefined && args.eval !== '') {
       return {
-        ok: false,
-        url: args.url,
-        selector: args.selector,
-        error: '`selector` and `eval` cannot be combined: only one expression value can be returned',
-        hint: 'Put the extra work in `eval` and drop `selector`, or keep `selector` and read the text it returns.',
+        immediate: {
+          ok: false,
+          url: args.url,
+          selector: args.selector,
+          error: '`selector` and `eval` cannot be combined: only one expression value can be returned',
+          hint: 'Put the extra work in `eval` and drop `selector`, or keep `selector` and read the text it returns.',
+        },
       };
     }
   }
   const argv = buildArgs(args);
   const timeoutMs = args.timeoutMs ?? 30000;
-  const isBinary = BINARY_DUMPS.has(args.dump);
 
   // Reject a byte-returning dump with nowhere to put it before spending a fetch.
   if (isBinary && (args.writeTo === undefined || args.writeTo === '')) {
     return {
-      ok: false,
-      url: args.url,
-      error: `dump "${String(args.dump)}" produces bytes and cannot be returned as text`,
-      sandboxTlsBlock: false,
-      hint: `Pass writeTo with an absolute .${args.dump === 'pdf' ? 'pdf' : 'png'} path, then read that file.`,
+      immediate: {
+        ok: false,
+        url: args.url,
+        error: `dump "${String(args.dump)}" produces bytes and cannot be returned as text`,
+        sandboxTlsBlock: false,
+        hint: `Pass writeTo with an absolute .${args.dump === 'pdf' ? 'pdf' : 'png'} path, then read that file.`,
+      },
     };
   }
 
@@ -582,20 +848,28 @@ export function runFetch(options) {
     : undefined;
   if (writeFailure !== undefined) {
     return {
-      ok: false,
-      url: args.url,
-      error: writeFailure,
-      sandboxTlsBlock: false,
-      hint: 'Pass an absolute path whose parent directory can be created, or read the result inline instead of using writeTo.',
+      immediate: {
+        ok: false,
+        url: args.url,
+        error: writeFailure,
+        sandboxTlsBlock: false,
+        hint: 'Pass an absolute path whose parent directory can be created, or read the result inline instead of using writeTo.',
+      },
     };
   }
 
-  const outcome = fetchOnce({
-    exe: options.exe,
-    args: argv,
-    timeoutMs,
-  });
+  return { args, argv, timeoutMs, isBinary, options };
+}
 
+/**
+ * Assemble the canonical tool value from a settled engine outcome.
+ *
+ * @param prepared - validated parameters from {@link prepareFetch}.
+ * @param outcome - raw stdout/stderr/status from `fetchOnce` / `fetchOnceAsync`.
+ * @returns the canonical tool value.
+ */
+function assembleFetchResult(prepared, outcome) {
+  const { args, isBinary, options } = prepared;
   const bytes = outcome.stdout.length;
   const stderr = outcome.spawnError === undefined ? outcome.stderr : `${outcome.spawnError} | ${outcome.stderr}`;
 
@@ -666,21 +940,68 @@ export function runFetch(options) {
         hint: `The image the server returned was written to ${String(args.writeTo)}. Drop \`failOnHttpError\` to treat this as ordinary output.`,
       };
     }
-    const text = outcome.stdout.toString('utf8');
+    const rawText = outcome.stdout.toString('utf8');
+    const selectorPayload = typeof args.selector === 'string' && args.selector.trim() !== ''
+      ? parseSelectorResult(rawText)
+      : undefined;
+    const errorText = selectorPayload !== undefined ? selectorPayload.joined : rawText;
+    const errorBytes = selectorPayload !== undefined ? Buffer.from(errorText, 'utf8') : outcome.stdout;
     const status = reported
-      ?? (args.dump === 'json' && text.trimStart().startsWith('{') ? parseStatus(text) : undefined);
+      ?? (args.dump === 'json' && rawText.trimStart().startsWith('{') ? parseStatus(rawText) : undefined);
+    const errorLimit = args.maxChars !== undefined
+      ? args.maxChars
+      : Math.min(options.maxChars ?? 200000, DEFAULT_ERROR_BODY_MAX_CHARS);
+    const clamped = clampOutput({
+      text: errorText,
+      rawBytes: errorBytes,
+      maxChars: errorLimit,
+      writeTo: args.writeTo,
+    });
+    const baseError = stderr.trim() === ''
+      ? `the server answered with an HTTP error status${status === undefined ? '' : ` (${String(status)})`}`
+      : stderr.trim();
+    if (!clamped.ok) {
+      return {
+        ok: false,
+        url: args.url,
+        httpError: true,
+        ...(status === undefined ? {} : { status }),
+        error: clamped.error,
+        hint: 'Pass an absolute path whose parent directory can be created.',
+      };
+    }
+    if (clamped.path !== undefined) {
+      return {
+        ok: false,
+        url: args.url,
+        kind: 'text',
+        httpError: true,
+        ...(status === undefined ? {} : { status }),
+        error: baseError,
+        path: clamped.path,
+        chars: clamped.chars,
+        bytes: clamped.bytes,
+        truncated: false,
+        hint: `The error page body was written to ${String(clamped.path)} (${String(clamped.bytes)} bytes). Read that file to inspect it, or drop \`failOnHttpError\` to treat this as ordinary output.`,
+      };
+    }
     return {
       ok: false,
       url: args.url,
+      kind: 'text',
       httpError: true,
       ...(status === undefined ? {} : { status }),
-      error: stderr.trim() === ''
-        ? `the server answered with an HTTP error status${status === undefined ? '' : ` (${String(status)})`}`
-        : stderr.trim(),
-      content: text,
-      chars: text.length,
-      hint: 'The request reached a server and it refused. The content above is the error page as the engine rendered it, '
-        + 'so it is often worth reading. Drop `failOnHttpError` to treat this as ordinary content instead.',
+      error: baseError,
+      content: clamped.content,
+      chars: clamped.chars,
+      bytes: clamped.bytes,
+      truncated: clamped.truncated,
+      ...(clamped.omitted !== undefined ? { omitted: clamped.omitted } : {}),
+      ...(clamped.note !== undefined ? { note: clamped.note } : {}),
+      hint: clamped.truncated
+        ? 'The request reached a server and it refused. The error body above was truncated; pass `writeTo` (or a larger `maxChars`) to inspect the full page, or drop `failOnHttpError`.'
+        : 'The request reached a server and it refused. The content above is the error page as the engine rendered it, '
+          + 'so it is often worth reading. Drop `failOnHttpError` to treat this as ordinary content instead.',
     };
   }
 
@@ -738,20 +1059,6 @@ export function runFetch(options) {
   }
 
   if (isBinary) {
-    // A binary dump produces nothing for an HTTP error: the engine exits 1 before
-    // rendering anything, unlike the text dumps which exit 22 with the body kept.
-    // Nothing is written, so say that rather than leaving an empty file behind.
-    if (outcome.status !== 0) {
-      const status = httpStatusFrom(stderr);
-      return {
-        ok: false,
-        url: args.url,
-        ...(status === undefined ? {} : { status }),
-        httpError: outcome.status === ENGINE_HTTP_ERROR_STATUS || status !== undefined,
-        error: stderr.trim() === '' ? `moli exited with status ${String(outcome.status)} before producing ${String(args.dump)} output` : stderr.trim(),
-        hint: 'The engine could not render this page, so no file was written. A text dump (markdown, html or json) still captures an HTTP error body; binary output does not.',
-      };
-    }
     const writeFailure = writeOutput(args.writeTo, outcome.stdout);
     if (writeFailure !== undefined) {
       return { ok: false, url: args.url, error: writeFailure, sandboxTlsBlock: false, hint: 'Pass an absolute path whose parent directory can be created.' };
@@ -768,6 +1075,7 @@ export function runFetch(options) {
   }
 
   const text = outcome.stdout.toString('utf8');
+  const limit = args.maxChars ?? options.maxChars;
   // A selector result comes back as our own sentinel, because an empty selection and
   // a page with no text are both an empty string from the engine -- verified: an
   // expression returning `""` exits 0 with an empty line. Reporting "matched
@@ -803,17 +1111,38 @@ export function runFetch(options) {
         hint: 'The elements are probably images, icons or empty containers. Use `eval` if you need their attributes rather than their text.',
       };
     }
+    const clamped = clampOutput({
+      text: payload.joined,
+      rawBytes: Buffer.from(payload.joined, 'utf8'),
+      maxChars: limit,
+      writeTo: args.writeTo,
+    });
+    if (!clamped.ok) {
+      return {
+        ok: false,
+        url: args.url,
+        selector: args.selector,
+        error: clamped.error,
+        sandboxTlsBlock: false,
+        hint: 'Pass an absolute path whose parent directory can be created.',
+      };
+    }
+    const emptyNote = payload.matched > payload.withText
+      ? `${String(payload.matched - payload.withText)} of the ${String(payload.matched)} matched elements had no text and were left out.`
+      : undefined;
+    const combinedNote = [emptyNote, clamped.note].filter(part => part !== undefined).join(' ');
     return {
       ok: true,
       url: args.url,
       kind: 'text',
       selector: args.selector,
-      content: payload.joined,
-      chars: payload.joined.length,
       matched: payload.matched,
-      ...(payload.matched > payload.withText
-        ? { note: `${String(payload.matched - payload.withText)} of the ${String(payload.matched)} matched elements had no text and were left out.` }
-        : {}),
+      ...(clamped.path !== undefined ? { path: clamped.path } : { content: clamped.content }),
+      chars: clamped.chars,
+      bytes: clamped.bytes,
+      truncated: clamped.truncated,
+      ...(clamped.omitted !== undefined ? { omitted: clamped.omitted } : {}),
+      ...(combinedNote === '' ? {} : { note: combinedNote }),
     };
   }
   // `eval` together with `dump` is the engine's documented behaviour -- it discards
@@ -842,74 +1171,91 @@ export function runFetch(options) {
       hint: 'The request reached the server; the URL or credentials are the problem, not the network.',
     };
   }
-  if (args.writeTo !== undefined && args.writeTo !== '') {
-    const writeFailure = writeOutput(args.writeTo, outcome.stdout);
-    if (writeFailure !== undefined) {
-      return { ok: false, url: args.url, error: writeFailure, sandboxTlsBlock: false, hint: 'Pass an absolute path whose parent directory can be created.' };
-    }
+  const clamped = clampOutput({
+    text,
+    rawBytes: outcome.stdout,
+    maxChars: limit,
+    writeTo: args.writeTo,
+  });
+  if (!clamped.ok) {
     return {
-      ok: true,
+      ok: false,
       url: args.url,
-      kind: 'text',
-      dump: args.dump ?? 'html',
-      path: args.writeTo,
-      chars: text.length,
-      bytes,
-      note: evalNote === undefined
-        ? 'Full output saved to file; read it for the complete text.'
-        : `Full output saved to file; read it for the complete text. ${evalNote}`,
-      ...(evalDiscarded ? { evalDiscarded: true } : {}),
+      error: clamped.error,
+      sandboxTlsBlock: false,
+      hint: 'Pass an absolute path whose parent directory can be created.',
     };
   }
-
-  const limit = args.maxChars ?? options.maxChars;
-  const truncated = typeof limit === 'number' && limit > 0 && text.length > limit;
-  // Keep the head and the tail rather than only the head. For a rendered page the
-  // head is chrome -- a nav bar, a consent banner, dozens of image placeholders --
-  // so a head-only slice can return 200,000 characters of navigation and none of
-  // the content the caller asked for. Splitting the budget keeps whatever the page
-  // ends with, and the note says exactly what went missing so the caller can decide
-  // whether to re-fetch with writeTo.
-  let content = text;
-  let note;
-  let omitted;
-  if (truncated) {
-    // Reserve room for the marker, but never let it swallow a small budget.
-    const reserve = Math.min(240, Math.floor(limit / 8));
-    const budget = Math.max(2, limit - reserve);
-    const headLen = Math.ceil(budget * 0.6);
-    const tailLen = budget - headLen;
-    omitted = text.length - budget;
-    // The marker inside the body is only a position signal: where the gap is and how
-    // big it is. Everything actionable -- the head/tail split, the total, the writeTo
-    // escape -- lives in the note, which is rendered once at the top. Both used to
-    // say the same thing, and on a 2,000-character budget the two copies cost 12.6%
-    // of everything the model received.
-    const mark = `\n\n… [dsh-moli] ${String(omitted)} characters omitted …\n\n`;
-    content = text.slice(0, headLen) + mark + text.slice(text.length - tailLen);
-    note = `Truncated to fit maxChars: the first ${String(headLen)} and the last ${String(tailLen)} of ${String(text.length)} characters are shown, with ${String(omitted)} omitted in the middle. Pass writeTo to keep all ${String(text.length)}.`;
-  }
-  // `eval` together with `dump` is the engine's documented behaviour -- it discards
-  // the expression's value and dumps the page state the expression produced -- but
-  // it reads as a successful answer to a question that was never answered. The
-  // caller asked for `{probe:1}` and got 900 characters of Markdown. The value is
-  // still discarded (that combination is genuinely useful for mutating a page before
-  // capturing it), so the result has to say so rather than look clean.
+  const combinedNote = [clamped.note, evalNote].filter(part => part !== undefined).join(' ');
   return {
     ok: true,
     url: args.url,
     kind: 'text',
     dump: args.dump ?? 'html',
-    content,
-    chars: text.length,
-    bytes,
-    truncated,
-    ...(truncated ? { omitted } : {}),
+    ...(clamped.path !== undefined ? { path: clamped.path } : { content: clamped.content }),
+    chars: clamped.chars,
+    bytes: clamped.bytes,
+    truncated: clamped.truncated,
+    ...(clamped.omitted !== undefined ? { omitted: clamped.omitted } : {}),
     ...(evalDiscarded ? { evalDiscarded: true } : {}),
-    ...(note === undefined && evalNote === undefined
-      ? {}
-      : { note: [note, evalNote].filter(part => part !== undefined).join(' ') }),
+    ...(combinedNote === '' ? {} : { note: combinedNote }),
   };
+}
+
+/**
+ * Execute one `moli fetch` request synchronously and materialize its result.
+ *
+ * Ordinary failures come back as `ok: false` values so the model can react; only
+ * a malformed request throws.
+ *
+ * @param options - resolved executable, validated arguments, and output policy.
+ * @returns the canonical tool value.
+ */
+export function runFetch(options) {
+  const prepared = prepareFetch(options);
+  if (prepared.immediate !== undefined) return prepared.immediate;
+  const outcome = fetchOnce({
+    exe: options.exe,
+    args: prepared.argv,
+    timeoutMs: prepared.timeoutMs,
+  });
+  return assembleFetchResult(prepared, outcome);
+}
+
+/**
+ * Asynchronous counterpart of {@link runFetch} supporting mid-flight `AbortSignal`.
+ *
+ * @param options - resolved executable, validated arguments, output policy, and optional `signal`.
+ * @returns promise resolving to the canonical tool value.
+ */
+export async function runFetchAsync(options) {
+  if (options.signal?.aborted === true) {
+    return {
+      ok: false,
+      url: options.args.url,
+      aborted: true,
+      error: 'moli fetch aborted',
+      hint: 'The request was cancelled before it finished.',
+    };
+  }
+  const prepared = prepareFetch(options);
+  if (prepared.immediate !== undefined) return prepared.immediate;
+  const outcome = await fetchOnceAsync({
+    exe: options.exe,
+    args: prepared.argv,
+    timeoutMs: prepared.timeoutMs,
+    signal: options.signal,
+  });
+  if (outcome.aborted === true || options.signal?.aborted === true) {
+    return {
+      ok: false,
+      url: prepared.args.url,
+      aborted: true,
+      error: 'moli fetch aborted',
+      hint: 'The request was cancelled before it finished.',
+    };
+  }
+  return assembleFetchResult(prepared, outcome);
 }
 
 /**
@@ -1046,6 +1392,54 @@ function writeOutput(path, bytes) {
  *   bypasses the proxy the real calls use reports a network the caller is not on.
  * @returns the diagnostic value.
  */
+/** Build the probe diagnostic payload from a settled fetch outcome. */
+function formatProbeResult({ exe, version, probeUrl, insecureTls, outcome }) {
+  const stderr = outcome.spawnError === undefined ? outcome.stderr : `${outcome.spawnError} | ${outcome.stderr}`;
+  // A zero exit means moli reached the host and fetched it. Requiring non-empty
+  // stdout as well would report httpsOk:false for a page that simply has no
+  // text — a probe URL is not guaranteed to carry content, and the field is
+  // documented as "can reach HTTPS", which is what the exit status proves.
+  const ok = outcome.status === 0;
+  const revocation = /CRYPT_E_REVOCATION_OFFLINE|revocation/iu.test(stderr);
+  const insecure = insecureTls === true;
+  return {
+    exe,
+    version: version ?? 'unknown',
+    // `httpsOk` describes the process that ran this call, which for the plugin is
+    // the DSH host. It says nothing about whether a separate restricted shell can
+    // reach the network -- under the file sandbox that shell fails on TLS while
+    // this path succeeds, so the scope is stated rather than implied.
+    httpsOkScope: 'the process that ran this probe (the DSH host process when called through moli_probe), not any other shell on this machine',
+    httpsOk: ok,
+    insecureTls: insecure,
+    tlsVerification: insecure ? 'disabled' : 'enabled',
+    probeUrl,
+    detail: ok
+      ? (outcome.stdout.length > 0
+        ? (insecure
+          ? 'HTTPS fetch succeeded from the DSH host process (with TLS verification disabled via insecureTls).'
+          : 'HTTPS fetch succeeded from the DSH host process.')
+        : (insecure
+          ? 'HTTPS fetch succeeded from the DSH host process (the probe URL returned no text; TLS verification disabled via insecureTls).'
+          : 'HTTPS fetch succeeded from the DSH host process (the probe URL returned no text).'))
+      : revocation && !insecure
+        ? `${stderr} | This is a certificate-revocation check failing (offline CRL/OCSP responder); retrying with insecureTls: true normally clears it.`
+        : stderr,
+    sandboxTlsBlock: isSandboxTlsFailure(stderr),
+    revocationBlock: revocation,
+  };
+}
+
+/**
+ * Report whether the engine exists and can reach HTTPS from this process.
+ *
+ * @param exe - absolute path to `moli.exe`.
+ * @param probeUrl - an HTTPS URL to fetch in text mode.
+ * @param insecureTls - pass the engine's no-verify flag.
+ * @param proxy - forward proxy to probe through, if one is configured. A probe that
+ *   bypasses the proxy the real calls use reports a network the caller is not on.
+ * @returns the diagnostic value.
+ */
 export function probe(exe, probeUrl, insecureTls = false, proxy = undefined) {
   const version = moliVersion(exe);
   // Built by the same function as every other fetch, so the probe exercises the
@@ -1057,31 +1451,27 @@ export function probe(exe, probeUrl, insecureTls = false, proxy = undefined) {
     ...(proxy === undefined || proxy === '' ? {} : { proxy }),
   });
   const outcome = fetchOnce({ exe, args: probeArgs, timeoutMs: 20000 });
-  const stderr = outcome.spawnError === undefined ? outcome.stderr : `${outcome.spawnError} | ${outcome.stderr}`;
-  // A zero exit means moli reached the host and fetched it. Requiring non-empty
-  // stdout as well would report httpsOk:false for a page that simply has no
-  // text — a probe URL is not guaranteed to carry content, and the field is
-  // documented as "can reach HTTPS", which is what the exit status proves.
-  const ok = outcome.status === 0;
-  const revocation = /CRYPT_E_REVOCATION_OFFLINE|revocation/iu.test(stderr);
-  return {
-    exe,
-    version: version ?? 'unknown',
-    // `httpsOk` describes the process that ran this call, which for the plugin is
-    // the DSH host. It says nothing about whether a separate restricted shell can
-    // reach the network -- under the file sandbox that shell fails on TLS while
-    // this path succeeds, so the scope is stated rather than implied.
-    httpsOkScope: 'the process that ran this probe (the DSH host process when called through moli_probe), not any other shell on this machine',
-    httpsOk: ok,
-    probeUrl,
-    detail: ok
-      ? (outcome.stdout.length > 0
-        ? 'HTTPS fetch succeeded from the DSH host process.'
-        : 'HTTPS fetch succeeded from the DSH host process (the probe URL returned no text).')
-      : revocation && !insecureTls
-        ? `${stderr} | This is a certificate-revocation check failing (offline CRL/OCSP responder); retrying with the no-verify flag normally clears it.`
-        : stderr,
-    sandboxTlsBlock: isSandboxTlsFailure(stderr),
-    revocationBlock: revocation,
-  };
+  return formatProbeResult({ exe, version, probeUrl, insecureTls, outcome });
+}
+
+/**
+ * Asynchronous counterpart of {@link probe}, forwarding an optional `AbortSignal`.
+ *
+ * @param exe - absolute path to `moli.exe`.
+ * @param probeUrl - an HTTPS URL to fetch in text mode.
+ * @param insecureTls - pass the engine's no-verify flag.
+ * @param proxy - forward proxy to probe through, if one is configured.
+ * @param signal - optional cancellation signal.
+ * @returns promise resolving to the diagnostic value.
+ */
+export async function probeAsync(exe, probeUrl, insecureTls = false, proxy = undefined, signal = undefined) {
+  const version = moliVersion(exe);
+  const probeArgs = buildArgs({
+    url: probeUrl,
+    dump: 'markdown',
+    ...(insecureTls === true ? { insecureTls: true } : {}),
+    ...(proxy === undefined || proxy === '' ? {} : { proxy }),
+  });
+  const outcome = await fetchOnceAsync({ exe, args: probeArgs, timeoutMs: 20000, signal });
+  return formatProbeResult({ exe, version, probeUrl, insecureTls, outcome });
 }

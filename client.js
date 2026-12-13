@@ -70,11 +70,14 @@ window.__ModuleLoader__.load({
       fieldMaxChars: "内联文本截断（字符）",
       hintMaxChars: "内联文本最多返回的字符数，默认 200000；超出时保留头尾并注明省略量，传 writeTo 可保留全文。",
       fieldInsecureTls: "跳过 TLS 验证（insecureTls）",
-      hintInsecureTls: '本网络证书吊销应答不可达时，GitHub 等 HTTPS 主机可能报错；开启后透传 moli 的 no-verify 标志。默认开启。',
+      hintInsecureTls: '默认关闭（false）以执行完整 TLS 校验。仅当过滤代理导致证书吊销应答不可达（CRYPT_E_REVOCATION_OFFLINE）时开启。',
       fieldExePath: "引擎路径（exePath）",
       hintExePath: "可选。指定 moli 可执行文件的绝对路径；留空则自动在常见安装位置查找。",
+      fieldSearchUrls: "搜索提供方列表（searchUrls）",
+      hintSearchUrls: "可选，以 | 分隔的搜索 URL 模板（含 {query}）；留空使用默认顺序（DuckDuckGo HTML → 百度 → Bing → Brave）。",
       placeholderProxy: "http://127.0.0.1:7890",
       placeholderExePath: "/home/user/.local/bin/moli",
+      placeholderSearchUrls: "https://html.duckduckgo.com/html/?q={query}|https://www.baidu.com/s?wd={query}",
     };
     var en = {
       nav: "Moli settings",
@@ -102,11 +105,14 @@ window.__ModuleLoader__.load({
       fieldMaxChars: "Inline truncation budget (chars)",
       hintMaxChars: "Max characters returned inline; 200000 by default. Beyond it the head and tail are kept with an omitted-count note; pass writeTo to keep everything.",
       fieldInsecureTls: "Skip TLS verification (insecureTls)",
-      hintInsecureTls: "When this network's CRL/OCSP responder is unreachable, HTTPS hosts like GitHub fail; enabling passes moli's no-verify flag. On by default.",
+      hintInsecureTls: "Off (false) by default for full TLS verification. Enable only behind a filtering proxy whose CRL/OCSP responder is unreachable (CRYPT_E_REVOCATION_OFFLINE).",
       fieldExePath: "Engine path (exePath)",
       hintExePath: "Optional. Absolute path to the moli executable; leave empty to search the usual install locations.",
+      fieldSearchUrls: "Search provider URLs (searchUrls)",
+      hintSearchUrls: "Optional |-separated search URL templates containing {query}; leave empty for the default order (DuckDuckGo HTML → Baidu → Bing → Brave).",
       placeholderProxy: "http://127.0.0.1:7890",
       placeholderExePath: "/home/user/.local/bin/moli",
+      placeholderSearchUrls: "https://html.duckduckgo.com/html/?q={query}|https://www.baidu.com/s?wd={query}",
     };
 
     // ── write helper (same contract as dsh-soul-md) ───────────────────────
@@ -144,6 +150,7 @@ window.__ModuleLoader__.load({
       { key: "maxChars", label: "fieldMaxChars", type: "number", min: 100, hint: "hintMaxChars" },
       { key: "insecureTls", label: "fieldInsecureTls", type: "select", options: [["true", "true"], ["false", "false"]], hint: "hintInsecureTls" },
       { key: "exePath", label: "fieldExePath", type: "text", hint: "hintExePath", placeholder: "placeholderExePath" },
+      { key: "searchUrls", label: "fieldSearchUrls", type: "text", hint: "hintSearchUrls", placeholder: "placeholderSearchUrls" },
     ];
     function toDraft(value) {
       var out = {};

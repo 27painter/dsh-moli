@@ -4,7 +4,6 @@
       config:
         defaultTimeoutMs: 30000
         maxChars: 200000
-        # This network's certificate-revocation responder is unreachable, so some
-        # HTTPS hosts (GitHub in particular) fail with CRYPT_E_REVOCATION_OFFLINE.
-        # true passes moli's no-verify flag; set false where revocation works.
-        insecureTls: true
+        # TLS host verification is enforced by default (false). Set true only behind
+        # a filtering proxy that blocks CRL/OCSP responders (CRYPT_E_REVOCATION_OFFLINE).
+        insecureTls: false

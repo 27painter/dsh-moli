@@ -6,9 +6,9 @@
  * host-neutral browser core. The build script copies that core into dist/lib so
  * the installed plugin is self-contained after Codex snapshots its directory.
  */
-import { findMoli, moliCandidates, moliVersion, probe, runFetch } from './lib/moli.js';
+import { findMoli, moliCandidates, moliVersion, probeAsync, runFetchAsync } from './lib/moli.js';
 import { MANUAL_INSTALL, installMoli } from './lib/install.js';
-import { clampSearchLimit, parseSearchUrls, providerLabel, runSearch } from './lib/search.js';
+import { clampSearchLimit, parseSearchUrls, providerLabel, runSearchAsync } from './lib/search.js';
 
 const SERVER_NAME = 'moli';
 const SERVER_VERSION = '__MOLI_VERSION__';
@@ -91,6 +91,7 @@ const FETCH_INPUT_SCHEMA = {
     noCss: { type: 'boolean', description: 'Disable page-authored CSS.' },
     resources: { type: 'boolean', description: 'Fetch optional media and text-track resources.' },
     withFrames: { type: 'boolean', description: 'Include subframes in output.' },
+    stripHidden: { type: 'boolean', description: 'Remove hidden DOM elements before extracting text/markdown or selector matches. Defaults to true for text dumps and selector.' },
     insecureTls: { type: 'boolean', description: 'Skip TLS host verification for this call.' },
     proxy: { type: 'string', description: 'Forward proxy for this call.' },
     profileDir: { type: 'string', description: 'Moli profile directory.' },
@@ -158,6 +159,10 @@ const VALUE_OUTPUT_SCHEMA = {
     content: { type: 'string' },
     path: { type: 'string' },
     status: { type: 'integer' },
+    truncated: { type: 'boolean' },
+    aborted: { type: 'boolean' },
+    insecureTls: { type: 'boolean' },
+    tlsVerification: { type: 'string' },
     count: { type: 'integer' },
     provider: { type: 'string' },
     proxy: { type: 'string' },
@@ -229,30 +234,31 @@ function callPolicy(args) {
   };
 }
 
-function executeFetch(args) {
+function executeFetch(args, signal) {
   const exe = engine();
-  if (exe === undefined) return missingEngine();
+  if (exe === undefined) return Promise.resolve(missingEngine());
   const policy = callPolicy(args);
-  return runFetch({
+  return runFetchAsync({
     exe,
     args: { ...args, timeoutMs: policy.timeoutMs },
     maxChars: policy.maxChars,
     proxy: policy.proxy,
     insecureTls: policy.insecureTls,
+    signal,
   });
 }
 
-function executeCapture(args) {
-  return executeFetch(args);
+function executeCapture(args, signal) {
+  return executeFetch(args, signal);
 }
 
-function executeSearch(args) {
+async function executeSearch(args, signal) {
   const exe = engine();
   if (exe === undefined) return missingEngine();
   const policy = callPolicy(args);
   // The provider loop, the relevance guard, and the link decoding live in the
   // shared search core so the Codex and OpenCode adapters answer identically.
-  const value = runSearch({
+  const value = await runSearchAsync({
     exe,
     query: args.query,
     limit: clampSearchLimit(args.limit, 10),
@@ -261,11 +267,12 @@ function executeSearch(args) {
     insecureTls: policy.insecureTls,
     timeoutMs: policy.timeoutMs,
     attemptTimeoutMs: config.searchAttemptTimeoutMs,
+    signal,
   });
   return { ...value, diagnostics: searchDiagnostics(policy.proxy) };
 }
 
-async function executeProbe(args) {
+async function executeProbe(args, signal) {
   if (args.action === 'install') {
     const outcome = await installMoli({
       exePath: config.exePath,
@@ -274,6 +281,7 @@ async function executeProbe(args) {
       proxy: config.proxy,
       locate: findMoli,
       candidates: moliCandidates(config.exePath),
+      signal,
     });
     if (outcome.ok === true) cachedExe = outcome.exe;
     return { ...outcome, installed: outcome.ok === true };
@@ -284,12 +292,22 @@ async function executeProbe(args) {
   }
   const version = moliVersion(exe) ?? 'unknown';
   if (args.checkHttps !== true) {
-    return { installed: true, ok: true, exe, version, httpsOk: undefined, httpsOkScope: 'not checked', diagnostics: searchDiagnostics(config.proxy) };
+    return {
+      installed: true,
+      ok: true,
+      exe,
+      version,
+      httpsOk: undefined,
+      httpsOkScope: 'not checked',
+      insecureTls: config.insecureTls,
+      tlsVerification: config.insecureTls ? 'disabled' : 'enabled',
+      diagnostics: searchDiagnostics(config.proxy),
+    };
   }
   // The probe goes through the configured proxy, so `httpsOk` describes the path
   // search and fetch actually take rather than a direct connection the caller
   // cannot use.
-  const result = probe(exe, 'https://example.com', config.insecureTls, config.proxy);
+  const result = await probeAsync(exe, 'https://example.com', config.insecureTls, config.proxy, signal);
   return {
     installed: true,
     ok: result.httpsOk === true,
@@ -297,6 +315,8 @@ async function executeProbe(args) {
     version,
     httpsOk: result.httpsOk,
     httpsOkScope: result.httpsOkScope,
+    insecureTls: result.insecureTls,
+    tlsVerification: result.tlsVerification,
     sandboxTlsBlock: result.sandboxTlsBlock,
     revocationBlock: result.revocationBlock,
     detail: result.detail,
@@ -309,7 +329,12 @@ function renderFetchValue(value) {
     const lines = [`Moli fetch failed${typeof value.url === 'string' ? ` for ${value.url}` : ''}: ${String(value.error ?? 'unknown error')}`];
     if (typeof value.status === 'number') lines.push(`HTTP status: ${String(value.status)}`);
     if (typeof value.hint === 'string' && value.hint !== '') lines.push(`Next: ${value.hint}`);
-    if (typeof value.content === 'string' && value.content !== '') lines.push('', value.content);
+    if (value.httpError === true && typeof value.path === 'string') {
+      lines.push(`The error page was still written to ${value.path} (${String(value.bytes)} bytes).`);
+    } else if (typeof value.content === 'string' && value.content !== '') {
+      if (typeof value.note === 'string' && value.note !== '') lines.push('', value.note);
+      lines.push('', value.content);
+    }
     return lines.join('\n');
   }
   if (value.kind === 'binary') {
@@ -323,7 +348,11 @@ function renderFetchValue(value) {
     parts.push(`Selector ${JSON.stringify(value.selector)} matched ${String(value.matched)} element(s).`);
   }
   if (typeof value.note === 'string' && value.note !== '') parts.push(value.note);
-  parts.push(String(value.content ?? ''));
+  if (typeof value.path === 'string') {
+    parts.push(`Output written to ${value.path} (${String(value.bytes)} bytes).`);
+  } else {
+    parts.push(String(value.content ?? ''));
+  }
   return parts.join('\n\n');
 }
 
@@ -359,6 +388,11 @@ function renderProbeValue(value) {
   }
   const lines = [`${String(value.version)} at ${String(value.exe)}`];
   const diagnostics = value.diagnostics;
+  if (typeof value.insecureTls === 'boolean') {
+    lines.push(value.insecureTls
+      ? 'TLS verification: disabled (insecureTls=true).'
+      : 'TLS verification: enabled.');
+  }
   if (diagnostics !== null && typeof diagnostics === 'object') {
     lines.push(`Proxy: ${diagnostics.proxy === null ? 'not configured' : String(diagnostics.proxy)}`);
     if (Array.isArray(diagnostics.providers) && diagnostics.providers.length > 0) {
@@ -377,17 +411,17 @@ function renderToolValue(name, value) {
   return renderFetchValue(value);
 }
 
-async function executeTool(name, args) {
+async function executeTool(name, args, signal) {
   const input = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
   switch (name) {
     case 'moli_search':
-      return executeSearch(input);
+      return executeSearch(input, signal);
     case 'moli_fetch':
-      return executeFetch(input);
+      return executeFetch(input, signal);
     case 'moli_capture':
-      return executeCapture(input);
+      return executeCapture(input, signal);
     case 'moli_probe':
-      return executeProbe(input);
+      return executeProbe(input, signal);
     default:
       return { ok: false, error: `unknown tool: ${String(name)}` };
   }
@@ -409,7 +443,9 @@ function writeError(id, code, message, data) {
   });
 }
 
-async function handleRequest(message) {
+const inFlightControllers = new Map();
+
+async function handleRequest(message, signal) {
   const { id, method, params } = message;
   if (method === 'initialize') {
     const requested = params?.protocolVersion;
@@ -431,7 +467,7 @@ async function handleRequest(message) {
   }
   if (method === 'tools/call') {
     const name = typeof params?.name === 'string' ? params.name : '';
-    const value = await executeTool(name, params?.arguments);
+    const value = await executeTool(name, params?.arguments, signal);
     const isError = value.ok === false || (name === 'moli_probe' && value.installed === false);
     writeResult(id, {
       content: [{ type: 'text', text: renderToolValue(name, value) }],
@@ -455,13 +491,21 @@ async function handleMessage(message) {
   if (message === null || typeof message !== 'object') return;
   const hasId = Object.prototype.hasOwnProperty.call(message, 'id');
   if (!hasId) {
-    // notifications/initialized and cancellation notifications need no response.
+    if (message.method === 'notifications/cancelled') {
+      const targetId = message.params?.requestId;
+      const controller = inFlightControllers.get(targetId);
+      if (controller !== undefined) controller.abort(new Error(String(message.params?.reason ?? 'cancelled')));
+    }
     return;
   }
+  const controller = new AbortController();
+  inFlightControllers.set(message.id, controller);
   try {
-    await handleRequest(message);
+    await handleRequest(message, controller.signal);
   } catch (error) {
     writeError(message.id, -32603, `internal error: ${String(error?.message ?? error)}`);
+  } finally {
+    inFlightControllers.delete(message.id);
   }
 }
 

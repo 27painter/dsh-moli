@@ -127,6 +127,9 @@ jobs:
       - name: link-install-verify (no schemastery, tools still register)
         run: node verify/link-install-verify.mjs
 
+      - name: improvements-verify (clampOutput, stripHidden, AbortSignal, insecureTls, DSH search provider)
+        run: node verify/improvements-verify.mjs
+
   engine:
     name: engine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -25,7 +25,7 @@
  *
  * @module dsh-moli/lib/search
  */
-import { runFetch } from './moli.js';
+import { runFetch, runFetchAsync } from './moli.js';
 
 /**
  * Search providers tried in order, most reliable first.
@@ -310,65 +310,76 @@ export function isRelated(query, results) {
  * @returns the canonical search value: `ok`, `results`, `attempts`, and either
  *   `provider`/`count` on success or `error`/`hint` on failure.
  */
-export function runSearch(options) {
-  const fetch = typeof options.fetch === 'function' ? options.fetch : runFetch;
-  const query = String(options.query ?? '').trim();
-  if (query === '') return { ok: false, error: 'query must not be empty', results: [] };
-  const limit = clampSearchLimit(options.limit, 10);
-  const urls = parseSearchUrls(options.urls);
-  const attemptTimeoutMs = Number.isInteger(options.attemptTimeoutMs) && options.attemptTimeoutMs > 0
-    ? options.attemptTimeoutMs
-    : 20000;
-  const attempts = [];
-  let sawUnrelated = false;
-  for (const template of urls) {
-    if (typeof options.isAborted === 'function' && options.isAborted() === true) {
-      return { ok: false, query, error: 'search aborted', results: [], attempts };
-    }
-    const target = searchUrl(query, template);
-    const provider = providerLabel(template);
-    const started = Date.now();
-    const result = fetch({
-      exe: options.exe,
-      args: {
-        url: target,
-        // `wait: 'domcontentloaded'` is the measured best setting for a search page:
-        // DuckDuckGo answered in 1.0 s with it against 5.2 s for `load` and 3.3 s for
-        // `done`, with the same ten results. The small delay covers result markup
-        // that arrives just after the document.
-        eval: searchScript(limit),
-        wait: 'domcontentloaded',
-        delayMs: 600,
-        timeoutMs: Math.min(options.timeoutMs ?? attemptTimeoutMs, attemptTimeoutMs),
+/** Evaluate one provider's fetch result against the relevance guard. */
+function evaluateSearchAttempt({ query, target, provider, elapsedMs, result }) {
+  if (result?.aborted === true) {
+    return { aborted: true };
+  }
+  if (result?.ok !== true) {
+    return {
+      accepted: false,
+      unrelated: false,
+      attempt: {
+        provider,
+        searchUrl: target,
+        ok: false,
+        count: 0,
+        elapsedMs,
+        error: String(result?.error ?? 'unknown error'),
       },
-      maxChars: 100000,
-      proxy: options.proxy,
-      insecureTls: options.insecureTls,
-    });
-    const elapsedMs = Date.now() - started;
-    if (result.ok !== true) {
-      attempts.push({ provider, searchUrl: target, ok: false, count: 0, elapsedMs, error: String(result.error ?? 'unknown error') });
-      continue;
-    }
-    let results;
-    try {
-      results = JSON.parse(result.content);
-    } catch {
-      attempts.push({ provider, searchUrl: target, ok: false, count: 0, elapsedMs, error: 'the rendered search page did not produce parseable result JSON' });
-      continue;
-    }
-    if (!Array.isArray(results)) {
-      attempts.push({ provider, searchUrl: target, ok: false, count: 0, elapsedMs, error: 'the search result payload was not an array' });
-      continue;
-    }
-    if (results.length === 0) {
-      attempts.push({ provider, searchUrl: target, ok: false, count: 0, elapsedMs, error: 'the search page reported no results' });
-      continue;
-    }
-    const relevance = isRelated(query, results);
-    if (relevance.related !== true) {
-      sawUnrelated = true;
-      attempts.push({
+    };
+  }
+  let results;
+  try {
+    results = JSON.parse(result.content);
+  } catch {
+    return {
+      accepted: false,
+      unrelated: false,
+      attempt: {
+        provider,
+        searchUrl: target,
+        ok: false,
+        count: 0,
+        elapsedMs,
+        error: 'the rendered search page did not produce parseable result JSON',
+      },
+    };
+  }
+  if (!Array.isArray(results)) {
+    return {
+      accepted: false,
+      unrelated: false,
+      attempt: {
+        provider,
+        searchUrl: target,
+        ok: false,
+        count: 0,
+        elapsedMs,
+        error: 'the search result payload was not an array',
+      },
+    };
+  }
+  if (results.length === 0) {
+    return {
+      accepted: false,
+      unrelated: false,
+      attempt: {
+        provider,
+        searchUrl: target,
+        ok: false,
+        count: 0,
+        elapsedMs,
+        error: 'the search page reported no results',
+      },
+    };
+  }
+  const relevance = isRelated(query, results);
+  if (relevance.related !== true) {
+    return {
+      accepted: false,
+      unrelated: true,
+      attempt: {
         provider,
         searchUrl: target,
         ok: false,
@@ -377,22 +388,19 @@ export function runSearch(options) {
         rejected: true,
         relevance,
         error: `${String(results.length)} result(s) had nothing in common with the query (none of ${String(relevance.total)} query term(s) appeared in any title, URL, or snippet), so this page was not an answer`,
-      });
-      continue;
-    }
-    attempts.push({ provider, searchUrl: target, ok: true, count: results.length, elapsedMs, relevance });
-    return {
-      ok: true,
-      query,
-      provider,
-      searchUrl: target,
-      count: results.length,
-      resultCount: results.length,
-      results,
-      attempts,
-      relevance,
+      },
     };
   }
+  return {
+    accepted: true,
+    attempt: { provider, searchUrl: target, ok: true, count: results.length, elapsedMs, relevance },
+    results,
+    relevance,
+  };
+}
+
+/** Build the failure response when all configured providers failed or were rejected. */
+function buildSearchFailure({ query, sawUnrelated, attempts, options }) {
   return {
     ok: false,
     query,
@@ -408,4 +416,121 @@ export function runSearch(options) {
     attempts,
     ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
   };
+}
+
+/** Build the fetch request options for one provider search attempt. */
+function searchFetchOptions({ options, target, limit, attemptTimeoutMs }) {
+  return {
+    exe: options.exe,
+    args: {
+      url: target,
+      // `wait: 'domcontentloaded'` is the measured best setting for a search page:
+      // DuckDuckGo answered in 1.0 s with it against 5.2 s for `load` and 3.3 s for
+      // `done`, with the same ten results. The small delay covers result markup
+      // that arrives just after the document.
+      eval: searchScript(limit),
+      wait: 'domcontentloaded',
+      delayMs: 600,
+      timeoutMs: Math.min(options.timeoutMs ?? attemptTimeoutMs, attemptTimeoutMs),
+    },
+    maxChars: 100000,
+    proxy: options.proxy,
+    insecureTls: options.insecureTls,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+}
+
+export function runSearch(options) {
+  const fetch = typeof options.fetch === 'function' ? options.fetch : runFetch;
+  const query = String(options.query ?? '').trim();
+  if (query === '') return { ok: false, error: 'query must not be empty', results: [] };
+  const limit = clampSearchLimit(options.limit, 10);
+  const urls = parseSearchUrls(options.urls);
+  const attemptTimeoutMs = Number.isInteger(options.attemptTimeoutMs) && options.attemptTimeoutMs > 0
+    ? options.attemptTimeoutMs
+    : 20000;
+  const attempts = [];
+  let sawUnrelated = false;
+  for (const template of urls) {
+    if (options.signal?.aborted === true || (typeof options.isAborted === 'function' && options.isAborted() === true)) {
+      return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+    }
+    const target = searchUrl(query, template);
+    const provider = providerLabel(template);
+    const started = Date.now();
+    const result = fetch(searchFetchOptions({ options, target, limit, attemptTimeoutMs }));
+    const elapsedMs = Date.now() - started;
+    const verdict = evaluateSearchAttempt({ query, target, provider, elapsedMs, result });
+    if (verdict.aborted) {
+      return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+    }
+    attempts.push(verdict.attempt);
+    if (!verdict.accepted) {
+      if (verdict.unrelated) sawUnrelated = true;
+      continue;
+    }
+    return {
+      ok: true,
+      query,
+      provider,
+      searchUrl: target,
+      count: verdict.results.length,
+      resultCount: verdict.results.length,
+      results: verdict.results,
+      attempts,
+      relevance: verdict.relevance,
+    };
+  }
+  return buildSearchFailure({ query, sawUnrelated, attempts, options });
+}
+
+/**
+ * Asynchronous counterpart of {@link runSearch}, forwarding `options.signal` to
+ * {@link runFetchAsync} so an aborted search cancels immediately.
+ *
+ * @param options - engine path, query, provider list, policy, optional `signal`, and optional `fetch`.
+ * @returns promise resolving to the canonical search value.
+ */
+export async function runSearchAsync(options) {
+  const fetchFn = typeof options.fetch === 'function' ? options.fetch : runFetchAsync;
+  const query = String(options.query ?? '').trim();
+  if (query === '') return { ok: false, error: 'query must not be empty', results: [] };
+  const limit = clampSearchLimit(options.limit, 10);
+  const urls = parseSearchUrls(options.urls);
+  const attemptTimeoutMs = Number.isInteger(options.attemptTimeoutMs) && options.attemptTimeoutMs > 0
+    ? options.attemptTimeoutMs
+    : 20000;
+  const attempts = [];
+  let sawUnrelated = false;
+  for (const template of urls) {
+    if (options.signal?.aborted === true || (typeof options.isAborted === 'function' && options.isAborted() === true)) {
+      return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+    }
+    const target = searchUrl(query, template);
+    const provider = providerLabel(template);
+    const started = Date.now();
+    const result = await fetchFn(searchFetchOptions({ options, target, limit, attemptTimeoutMs }));
+    const elapsedMs = Date.now() - started;
+    if (options.signal?.aborted === true || result?.aborted === true) {
+      return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+    }
+    const verdict = evaluateSearchAttempt({ query, target, provider, elapsedMs, result });
+    attempts.push(verdict.attempt);
+    if (!verdict.accepted) {
+      if (verdict.unrelated) sawUnrelated = true;
+      continue;
+    }
+    return {
+      ok: true,
+      query,
+      provider,
+      searchUrl: target,
+      count: verdict.results.length,
+      resultCount: verdict.results.length,
+      results: verdict.results,
+      attempts,
+      relevance: verdict.relevance,
+    };
+  }
+  return buildSearchFailure({ query, sawUnrelated, attempts, options });
 }
