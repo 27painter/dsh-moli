@@ -108,14 +108,14 @@ Codex plugin: [Awesome Codex Plugins](https://github.com/hashgraph-online/awesom
 #### OpenCode
 
 ```powershell
-opencode plugin add opencode-moli@3.2.1
+opencode plugin add opencode-moli@3.3.0
 ```
 
 Or add it to `opencode.json` / `opencode.jsonc`:
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.1"]
+  "plugins": ["opencode-moli@3.3.0"]
 }
 ```
 
@@ -148,18 +148,21 @@ works without a separate search API key.
 `moli_fetch` supports:
 
 ```text
-url, dump, writeTo, selector, eval, scroll, stripHidden, wait,
-waitSelector, waitScript, waitResponseUrl, waitResponseJson, delayMs,
-timeoutMs, maxChars, headers, userAgent, layout, scrollbars, noJs,
-noCss, resources, withFrames, insecureTls, failOnHttpError,
-profileDir, cookieFile, proxy
+url, dump, writeTo, selector, eval, scroll, stripHidden, mainOnly,
+cleanLinks, includeNodeIds, extractSearch, wait, waitSelector,
+waitScript, waitResponseUrl, waitResponseJson, delayMs, timeoutMs,
+maxChars, headers, userAgent, layout, scrollbars, noJs, noCss,
+resources, withFrames, insecureTls, failOnHttpError, profileDir,
+cookieFile, proxy
 ```
 
 Common examples:
 
 ```text
 moli_fetch url=https://example.com dump=markdown
+moli_fetch url=https://example.com dump=markdown mainOnly=true
 moli_fetch url=https://example.com dump=semantic_tree_text
+moli_fetch url=https://example.com dump=semantic_tree_text includeNodeIds=true
 moli_fetch url=https://example.com eval="document.title"
 moli_fetch url=https://example.com selector=".video-card"
 moli_fetch url=https://example.com/feed selector="h2" scroll=2000
@@ -177,6 +180,15 @@ All text output paths (`dump`, `selector`, `eval`, and `failOnHttpError` error b
 to an 8,000-character inline cap unless overridden by `maxChars` or `writeTo`. `stripHidden` defaults
 to `true` for text dumps and `selector`, skipping `hidden`, `aria-hidden="true"`, `display: none`,
 and `visibility: hidden` elements; pass `stripHidden: false` to include them.
+
+For `dump: "markdown"`, `cleanLinks` defaults to `true` (stripping common tracking parameters such as
+`utm_*`, `snr`, `rsv_*`, `dyTabStr`, and `ocid`, dropping/unwrapping `javascript:` links, and removing
+standalone cookie-consent banner lines), and `extractSearch` defaults to `true` so fetching a Baidu,
+Bing, DuckDuckGo, or Brave search URL returns clean titles, resolved target URLs, and snippets instead
+of SERP chrome. Pass `mainOnly: true` on noisy store/portal pages to strip navigation, banner, footer,
+sidebar, and consent containers and isolate the main article/content block. `semantic_tree_text` strips
+`[backendNodeId=...]` tags and collapses `- none` wrappers by default; pass `includeNodeIds: true`
+for raw IDs.
 
 ### Use `selector` for lists
 
@@ -266,7 +278,9 @@ is rejected, the call returns `ok: false` with an `attempts` record for each pro
 passing unrelated results off as a success.
 
 Result links are unwrapped: Bing's `u=a1...` redirects and DuckDuckGo's `/l/?uddg=` links are
-decoded to the real target URL. Baidu's `link?url=` links still need one more redirect hop.
+decoded to the real target URL, and Baidu's `mu` attributes / `link?url=` redirects are expanded to
+the final destination when direct egress is used (preserving any configured proxy boundary), with
+tracking query parameters stripped.
 
 Search is free and keyless, but result quality and anti-bot behavior are those of the public search
 pages, not a paid search API.
@@ -313,18 +327,20 @@ Local execution, network, proxy, cookie, TLS, and installer boundaries are docum
 
 ## Versions
 
-### 3.2.1
+### 3.3.0
 
-Unified text output clamping and `writeTo` across `dump`, `selector`, `eval`, and `failOnHttpError`
-error bodies (capping inline error bodies at 8,000 characters by default). Registered the keyless
-`moli` search provider on DSH via `ctx.web.registerSearchProvider` (`DSH_WEB_SEARCH_PROVIDER=moli`
-or `web.searchProvider: moli`) without adding extra tool names. Added `stripHidden` (defaulting to
-`true` for text dumps and `selector`), mid-flight cancellation via `AbortSignal` (including Codex
-MCP `notifications/cancelled`), and switched `insecureTls` default to `false` with TLS status
-reported in `moli_probe`.
+Added `mainOnly` primary-content and boilerplate-chrome extraction (removing navigation, banner, footer,
+sidebar, and cookie-consent containers), default Markdown link/tracking-parameter and cookie-banner
+cleanup (`cleanLinks`, defaulting to `true`), compact `semantic_tree_text` output without
+`[backendNodeId=...]` / `- none` wrappers (`includeNodeIds`, defaulting to `false`), automatic
+structured search-result extraction when fetching Baidu/Bing/DuckDuckGo/Brave search URLs as Markdown
+(`extractSearch`, defaulting to `true`), and Baidu `mu` + `link?url=` redirect expansion in both
+search and SERP fetch modes.
 
 <details>
 <summary>Earlier releases</summary>
+
+- **3.2.1** — Unified text output clamping and `writeTo` across `dump`, `selector`, `eval`, and `failOnHttpError` error bodies (capping inline error bodies at 8,000 characters by default). Registered the keyless `moli` search provider on DSH via `ctx.web.registerSearchProvider` (`DSH_WEB_SEARCH_PROVIDER=moli` or `web.searchProvider: moli`) without adding extra tool names. Added `stripHidden` (defaulting to `true` for text dumps and `selector`), mid-flight cancellation via `AbortSignal` (including Codex MCP `notifications/cancelled`), and switched `insecureTls` default to `false` with TLS status reported in `moli_probe`.
 
 - **3.2.0** — Search defaults to DuckDuckGo HTML → Baidu → Bing → Brave (`domcontentloaded`), relevance guard rejecting unrelated provider pages, proxy flag placed before `--`, `writeTo` creating missing parent directories, and `moli_probe` reporting search providers and proxy state.
 - **3.1.0** — native OpenCode V2 adapter, including keyless websearch, `moli_fetch`, `moli_capture`, and `moli_probe`. DSH and Codex tool contracts are unchanged.

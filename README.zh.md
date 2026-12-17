@@ -101,14 +101,14 @@ Codex 收录页：[Awesome Codex Plugins](https://github.com/hashgraph-online/aw
 #### OpenCode
 
 ```powershell
-opencode plugin add opencode-moli@3.2.1
+opencode plugin add opencode-moli@3.3.0
 ```
 
 或写入 `opencode.json` / `opencode.jsonc`：
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.1"]
+  "plugins": ["opencode-moli@3.3.0"]
 }
 ```
 
@@ -139,18 +139,21 @@ moli_search query="current Rust release"
 `moli_fetch` 支持：
 
 ```text
-url, dump, writeTo, selector, eval, scroll, stripHidden, wait,
-waitSelector, waitScript, waitResponseUrl, waitResponseJson, delayMs,
-timeoutMs, maxChars, headers, userAgent, layout, scrollbars, noJs,
-noCss, resources, withFrames, insecureTls, failOnHttpError,
-profileDir, cookieFile, proxy
+url, dump, writeTo, selector, eval, scroll, stripHidden, mainOnly,
+cleanLinks, includeNodeIds, extractSearch, wait, waitSelector,
+waitScript, waitResponseUrl, waitResponseJson, delayMs, timeoutMs,
+maxChars, headers, userAgent, layout, scrollbars, noJs, noCss,
+resources, withFrames, insecureTls, failOnHttpError, profileDir,
+cookieFile, proxy
 ```
 
 常用调用：
 
 ```text
 moli_fetch url=https://example.com dump=markdown
+moli_fetch url=https://example.com dump=markdown mainOnly=true
 moli_fetch url=https://example.com dump=semantic_tree_text
+moli_fetch url=https://example.com dump=semantic_tree_text includeNodeIds=true
 moli_fetch url=https://example.com eval="document.title"
 moli_fetch url=https://example.com selector=".video-card"
 moli_fetch url=https://example.com/feed selector="h2" scroll=2000
@@ -167,6 +170,13 @@ moli_fetch url=https://example.com/missing failOnHttpError=true
 `maxChars` 或 `writeTo` 覆盖）。文本转储与 `selector` 默认开启 `stripHidden: true`，跳过
 `hidden`、`aria-hidden="true"`、`display: none` 与 `visibility: hidden` 元素；如需保留可显式传
 `stripHidden: false`。
+
+对于 `dump: "markdown"`，默认开启 `cleanLinks: true`（剥离 `utm_*`、`snr`、`rsv_*`、`dyTabStr`、
+`ocid` 等追踪参数、移除/解包 `javascript:` 链接并过滤独立 Cookie 横幅文本），并默认开启
+`extractSearch: true`，使直接抓取百度 / Bing / DuckDuckGo / Brave 搜索页 URL 时返回精炼后的
+标题、目标链接与摘要而非整页搜索导航。商店/门户等噪音较多的页面可加 `mainOnly: true` 去除导航、
+页头、页脚、侧栏与 Cookie 容器并抽取主体内容。`semantic_tree_text` 默认省略 `[backendNodeId=...]`
+与 `- none` 包装节点，传 `includeNodeIds: true` 可保留原始 ID。
 
 ### 列表优先使用 `selector`
 
@@ -250,8 +260,9 @@ DuckDuckGo HTML 约 1.0–1.2 秒返回 10 条结果。
 （这通常是中间层把响应串成了别人的页面，或遇到反爬拦截页），换下一个提供方。全部提供方失败或
 被拒时，调用返回 `ok: false`，并附上每个提供方的 `attempts` 记录，而不是把无关结果当成功返回。
 
-结果链接会被还原：Bing 的 `u=a1...` 跳转和 DuckDuckGo 的 `/l/?uddg=` 链接会解码成真实目标
-URL；百度的 `link?url=` 链接仍需再跟一次跳转。
+结果链接会被还原并清理追踪参数：Bing 的 `u=a1...` 跳转、DuckDuckGo 的 `/l/?uddg=` 链接都会
+解码成真实目标 URL；百度的 `mu` 属性与 `link?url=` 跳转会在直连条件下自动展开为真实目标 URL
+（若配置了代理则不绕过代理直接请求）。
 
 搜索免费、无需 API Key，但结果质量和反爬行为取决于这些公开搜索页本身，而不是付费搜索 API。
 
@@ -294,16 +305,18 @@ node verify/empty-verify.mjs
 
 ## 版本
 
-### 3.2.1
+### 3.3.0
 
-统一了 `dump`、`selector`、`eval` 与 `failOnHttpError` 错误体的文本体积限制与 `writeTo` 落盘路径
-（错误体默认内联上限 8,000 字符）。在 DSH 中通过 `ctx.web.registerSearchProvider` 注册免 API Key 的
-`moli` 搜索提供方（`DSH_WEB_SEARCH_PROVIDER=moli` 或 `web.searchProvider: moli`），不增加多余工具入口。
-新增 `stripHidden`（文本转储与 `selector` 默认开启）、基于 `AbortSignal` 的中途取消（含 Codex MCP
-`notifications/cancelled`），并将 `insecureTls` 默认值收紧为 `false`，同时在 `moli_probe` 报告 TLS 校验状态。
+新增 `mainOnly` 正文抽取与样板过滤开关（剔除导航、页眉、页脚、侧栏与 Cookie 容器并聚焦
+`main`/`article`/正文区域）；Markdown 默认开启链接追踪参数清理与独立 Cookie 横幅过滤（`cleanLinks`，
+默认 `true`）；`semantic_tree_text` 默认省略 `[backendNodeId=...]` 与 `- none` 包装节点（`includeNodeIds`，
+默认 `false`）；抓取百度/Bing/DuckDuckGo/Brave 搜索结果页的 Markdown 时自动抽取精炼结果列表
+（`extractSearch`，默认 `true`），并在搜索及 SERP 抓取中展开百度 `mu` 与 `link?url=` 跳转。
 
 <details>
 <summary>更早版本</summary>
+
+- **3.2.1** — 统一了 `dump`、`selector`、`eval` 与 `failOnHttpError` 错误体的文本体积限制与 `writeTo` 落盘路径（错误体默认内联上限 8,000 字符）。在 DSH 中通过 `ctx.web.registerSearchProvider` 注册免 API Key 的 `moli` 搜索提供方（`DSH_WEB_SEARCH_PROVIDER=moli` 或 `web.searchProvider: moli`），不增加多余工具入口。新增 `stripHidden`（文本转储与 `selector` 默认开启）、基于 `AbortSignal` 的中途取消（含 Codex MCP `notifications/cancelled`），并将 `insecureTls` 默认值收紧为 `false`，同时在 `moli_probe` 报告 TLS 校验状态。
 
 - **3.2.0** — 搜索默认顺序改为 DuckDuckGo HTML → 百度 → Bing → Brave（`domcontentloaded`），增加相关性校验、修复 `--http-proxy` 位置、`writeTo` 自动创建父目录，并在 `moli_probe` 报告搜索提供方与代理状态。
 - **3.1.0** — 新增原生 OpenCode V2 适配器，包括免费搜索、`moli_fetch`、`moli_capture` 与 `moli_probe`。DSH 与 Codex 的工具契约保持不变。

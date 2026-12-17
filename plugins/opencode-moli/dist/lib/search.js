@@ -25,7 +25,10 @@
  *
  * @module dsh-moli/lib/search
  */
+import { buildSerpExtractScript, cleanTrackingUrl, expandBaiduRedirects, isBaiduRedirectUrl } from './clean.js';
 import { runFetch, runFetchAsync } from './moli.js';
+
+export { expandBaiduRedirects, isBaiduRedirectUrl };
 
 /**
  * Search providers tried in order, most reliable first.
@@ -147,75 +150,7 @@ export function providerLabel(url) {
  * @returns a JavaScript expression that evaluates to a JSON array of results.
  */
 export function searchScript(limit) {
-  return `(() => {
-    const decodeResultUrl = href => {
-      try {
-        const parsed = new URL(href, location.href);
-        const duckTarget = parsed.searchParams.get('uddg');
-        if (duckTarget !== null && /^https?:\\/\\//i.test(duckTarget)) return duckTarget;
-        const bingTarget = parsed.searchParams.get('u');
-        if (bingTarget !== null) {
-          const base64 = (bingTarget.startsWith('a1') ? bingTarget.slice(2) : bingTarget)
-            .replace(/-/g, '+').replace(/_/g, '/');
-          const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
-          const decoded = atob(padded);
-          if (/^https?:\\/\\//i.test(decoded)) return decoded;
-        }
-        return parsed.href;
-      } catch {
-        return href;
-      }
-    };
-    const text = node => {
-      const inner = (node?.innerText ?? '').trim();
-      return inner !== '' ? inner : (node?.textContent ?? '').trim();
-    };
-    const clean = value => String(value ?? '')
-      .replace(/https?:\\/\\/\\S+/giu, '')
-      .replace(/\\s+/gu, ' ')
-      .replace(/\\s*Read more\\s*$/iu, '')
-      .trim()
-      .slice(0, 400);
-    const noResults = /There are no results|did not match any documents|No results found|No results for|没有找到相关结果/iu.test(document.body === null ? '' : document.body.innerText);
-    if (noResults) return JSON.stringify([]);
-    const selectors = ['li.b_algo', 'div.result', 'div.snippet[data-type="web"]', 'div.snippet', 'div.c-container', '[data-testid="result"]'];
-    if (/search\\.brave\\.com$/iu.test(location.hostname)) selectors.push('article');
-    const containers = [];
-    const seenNodes = new Set();
-    for (const selector of selectors) {
-      for (const node of document.querySelectorAll(selector)) {
-        if (!seenNodes.has(node)) {
-          seenNodes.add(node);
-          containers.push(node);
-        }
-      }
-    }
-    const candidates = containers.length > 0
-      ? containers
-      : [...document.querySelectorAll('a[href]')].filter(anchor => {
-          try {
-            const url = new URL(anchor.getAttribute('href') ?? '', location.href);
-            return /^https?:$/i.test(url.protocol) && url.hostname !== location.hostname;
-          } catch {
-            return false;
-          }
-        });
-    const seenUrls = new Set();
-    const results = candidates.map(node => {
-      const anchor = node.matches?.('a[href]') ? node : node.querySelector('h2 a, a.result__a, a[href]');
-      const url = decodeResultUrl(anchor?.getAttribute('href') ?? '');
-      return {
-        title: clean(text(node.querySelector?.('h2') ?? anchor)).slice(0, 300),
-        url,
-        snippet: clean(text(node.querySelector?.('.result__snippet, .b_caption p, .b_lineclamp2, .b_lineclamp3, .c-abstract, p') ?? node)),
-      };
-    }).filter(item => {
-      if (item.title === '' || !/^https?:\\/\\//i.test(item.url) || seenUrls.has(item.url)) return false;
-      seenUrls.add(item.url);
-      return true;
-    }).slice(0, ${String(limit)});
-    return JSON.stringify(results);
-  })()`;
+  return buildSerpExtractScript(limit);
 }
 
 /**
@@ -310,8 +245,8 @@ export function isRelated(query, results) {
  * @returns the canonical search value: `ok`, `results`, `attempts`, and either
  *   `provider`/`count` on success or `error`/`hint` on failure.
  */
-/** Evaluate one provider's fetch result against the relevance guard. */
-function evaluateSearchAttempt({ query, target, provider, elapsedMs, result }) {
+/** Parse one provider's fetch result into normalized results or a failed attempt. */
+function parseSearchAttempt({ target, provider, elapsedMs, result }) {
   if (result?.aborted === true) {
     return { aborted: true };
   }
@@ -374,6 +309,16 @@ function evaluateSearchAttempt({ query, target, provider, elapsedMs, result }) {
       },
     };
   }
+  for (const item of results) {
+    if (item !== null && typeof item === 'object' && typeof item.url === 'string') {
+      item.url = cleanTrackingUrl(item.url);
+    }
+  }
+  return { ok: true, results };
+}
+
+/** Check extracted search results against the relevance guard. */
+function scoreSearchAttempt({ query, target, provider, elapsedMs, results }) {
   const relevance = isRelated(query, results);
   if (relevance.related !== true) {
     return {
@@ -397,6 +342,13 @@ function evaluateSearchAttempt({ query, target, provider, elapsedMs, result }) {
     results,
     relevance,
   };
+}
+
+/** Evaluate one provider's fetch result against the relevance guard. */
+function evaluateSearchAttempt({ query, target, provider, elapsedMs, result }) {
+  const parsed = parseSearchAttempt({ target, provider, elapsedMs, result });
+  if (parsed.aborted || !parsed.ok) return parsed;
+  return scoreSearchAttempt({ query, target, provider, elapsedMs, results: parsed.results });
 }
 
 /** Build the failure response when all configured providers failed or were rejected. */
@@ -514,7 +466,23 @@ export async function runSearchAsync(options) {
     if (options.signal?.aborted === true || result?.aborted === true) {
       return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
     }
-    const verdict = evaluateSearchAttempt({ query, target, provider, elapsedMs, result });
+    const parsed = parseSearchAttempt({ target, provider, elapsedMs, result });
+    if (parsed.aborted) {
+      return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+    }
+    if (parsed.ok) {
+      await expandBaiduRedirects(parsed.results, {
+        proxy: options.proxy,
+        signal: options.signal,
+        resolveRedirect: options.resolveRedirect,
+      });
+      if (options.signal?.aborted === true) {
+        return { ok: false, query, aborted: true, error: 'search aborted', results: [], attempts };
+      }
+    }
+    const verdict = parsed.ok
+      ? scoreSearchAttempt({ query, target, provider, elapsedMs, results: parsed.results })
+      : parsed;
     attempts.push(verdict.attempt);
     if (!verdict.accepted) {
       if (verdict.unrelated) sawUnrelated = true;

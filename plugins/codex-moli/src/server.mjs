@@ -52,7 +52,7 @@ const FETCH_INPUT_SCHEMA = {
     dump: {
       type: 'string',
       enum: ['html', 'markdown', 'json', 'semantic_tree', 'semantic_tree_text', 'screenshot', 'screenshot_full', 'pdf'],
-      description: 'Output format. Omit for rendered HTML. Markdown is the most compact full-page reading format. Screenshot and PDF require writeTo.',
+      description: 'Output format. Omit for rendered HTML. Markdown is the most compact full-page reading format (cleans tracking URLs and extracts structured results on search-engine pages by default). semantic_tree_text omits backendNodeId and none wrappers by default unless includeNodeIds is true. Screenshot and PDF require writeTo.',
     },
     writeTo: {
       type: 'string',
@@ -92,6 +92,10 @@ const FETCH_INPUT_SCHEMA = {
     resources: { type: 'boolean', description: 'Fetch optional media and text-track resources.' },
     withFrames: { type: 'boolean', description: 'Include subframes in output.' },
     stripHidden: { type: 'boolean', description: 'Remove hidden DOM elements before extracting text/markdown or selector matches. Defaults to true for text dumps and selector.' },
+    mainOnly: { type: 'boolean', description: 'Strip navigation, banner, footer, sidebar, and cookie/consent chrome and isolate the primary main/article container before dumping text/markdown.' },
+    cleanLinks: { type: 'boolean', description: 'Strip tracking query parameters and javascript: links in Markdown output. Defaults to true.' },
+    includeNodeIds: { type: 'boolean', description: 'Keep backendNodeId annotations and none wrappers in semantic_tree_text. Defaults to false.' },
+    extractSearch: { type: 'boolean', description: 'When fetching a supported search-engine result URL (Baidu, Bing, DuckDuckGo, Brave) with dump: markdown, return extracted results instead of raw SERP chrome. Defaults to true.' },
     insecureTls: { type: 'boolean', description: 'Skip TLS host verification for this call.' },
     proxy: { type: 'string', description: 'Forward proxy for this call.' },
     profileDir: { type: 'string', description: 'Moli profile directory.' },
@@ -164,6 +168,8 @@ const VALUE_OUTPUT_SCHEMA = {
     insecureTls: { type: 'boolean' },
     tlsVerification: { type: 'string' },
     count: { type: 'integer' },
+    resultCount: { type: 'integer' },
+    searchExtracted: { type: 'boolean' },
     provider: { type: 'string' },
     proxy: { type: 'string' },
     attempts: { type: 'array', items: { type: 'object', additionalProperties: true } },

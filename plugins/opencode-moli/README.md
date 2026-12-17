@@ -25,7 +25,7 @@ From the repository root:
 npm run build:opencode
 ```
 
-The build copies the shared `lib/moli.js`, `lib/install.js`, and `lib/search.js` into
+The build copies the shared `lib/clean.js`, `lib/moli.js`, `lib/install.js`, and `lib/search.js` into
 `plugins/opencode-moli/dist/lib`, so the package is self-contained.
 
 ## Install
@@ -33,14 +33,14 @@ The build copies the shared `lib/moli.js`, `lib/install.js`, and `lib/search.js`
 Install the published package with OpenCode's package manager:
 
 ```powershell
-opencode plugin add opencode-moli@3.2.1
+opencode plugin add opencode-moli@3.3.0
 ```
 
 Equivalently, add the package to `opencode.json` or `opencode.jsonc`:
 
 ```json
 {
-  "plugins": ["opencode-moli@3.2.1"]
+  "plugins": ["opencode-moli@3.3.0"]
 }
 ```
 
@@ -106,7 +106,11 @@ provider is tried. If every provider fails or is rejected, the call returns
 `ok: false` with an `attempts` record per provider instead of unrelated results.
 
 Bing's `u=a1...` redirects and DuckDuckGo's `/l/?uddg=` links are decoded to the
-real target URL. Baidu's `link?url=` links still need one more redirect hop.
+real target URL, and Baidu's `mu` attributes / `link?url=` redirects are expanded
+when direct egress is used (preserving any configured proxy), with tracking query
+parameters stripped. Also, `moli_fetch` with `dump: "markdown"` supports `mainOnly`,
+`cleanLinks` (default `true`), `extractSearch` (default `true` for SERP URLs),
+and `includeNodeIds` (default `false` for compact `semantic_tree_text`).
 
 This is free and keyless, but the result quality and anti-bot behavior are those
 of the public search pages, not a paid search API.

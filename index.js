@@ -95,7 +95,7 @@ const FETCH_PARAMETERS = {
     dump: {
       type: 'string',
       enum: ['html', 'markdown', 'json', 'semantic_tree', 'semantic_tree_text', 'screenshot', 'screenshot_full', 'pdf'],
-      description: 'Output format. Omit for rendered HTML. `markdown` is the cheapest way to read a page. `semantic_tree_text` is for locating things by structure (role, name, backend id), not for saving tokens: its size follows the page\'s node density and it is often larger than markdown — measured at 1.8x on a node-dense page — so prefer it only when you need the structure. `json` carries status and final_url; screenshot/pdf need writeTo.',
+      description: 'Output format. Omit for rendered HTML. `markdown` is the cheapest way to read a page (cleans tracking URLs/empty javascript links by default and extracts structured results on search-engine pages). `semantic_tree_text` omits `[backendNodeId=...]` and `- none` wrappers by default (set `includeNodeIds: true` for raw IDs). `json` carries status and final_url; screenshot/pdf need writeTo.',
     },
     writeTo: {
       type: 'string',
@@ -147,6 +147,10 @@ const FETCH_PARAMETERS = {
     resources: { type: 'boolean', description: 'Also fetch images, fonts, audio, video, and text tracks.' },
     withFrames: { type: 'boolean', description: 'Include subframes in the output.' },
     stripHidden: { type: 'boolean', description: 'Remove hidden DOM elements (`hidden`, `aria-hidden="true"`, `display: none`, `visibility: hidden`) before extracting text/markdown or selector matches. Defaults to true for text dumps and selector.' },
+    mainOnly: { type: 'boolean', description: 'Strip navigation, banner, footer, sidebar, and cookie/consent chrome and isolate the primary `<main>` / `<article>` / article-body container before dumping text/markdown. Useful on noisy store or portal pages.' },
+    cleanLinks: { type: 'boolean', description: 'Strip common tracking/telemetry query parameters (`utm_*`, `snr`, `rsv_*`, `dyTabStr`, `ocid`, etc.) and `javascript:` links in Markdown output. Defaults to true; pass false for raw uncleaned links.' },
+    includeNodeIds: { type: 'boolean', description: 'Keep `[backendNodeId=...]` annotations and `- none` wrapper nodes in `semantic_tree_text` output. Defaults to false for a compact readable tree.' },
+    extractSearch: { type: 'boolean', description: 'When fetching a supported search-engine result URL (Baidu, Bing, DuckDuckGo, Brave) with `dump: "markdown"`, return extracted titles, decoded/expanded URLs, and snippets instead of raw SERP navigation chrome. Defaults to true; pass false for the full page markdown.' },
     insecureTls: { type: 'boolean', description: 'Skip TLS host verification. Use only for a known-broken local endpoint or filtering proxy.' },
     proxy: {
       type: 'string',
@@ -183,6 +187,8 @@ const FETCH_OUTPUT_SCHEMA = {
     evalDiscarded: { type: 'boolean' },
     selector: { type: 'string' },
     matched: { type: 'integer' },
+    searchExtracted: { type: 'boolean' },
+    resultCount: { type: 'integer' },
     truncated: { type: 'boolean' },
     aborted: { type: 'boolean' },
     error: { type: 'string' },

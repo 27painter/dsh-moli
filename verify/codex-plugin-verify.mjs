@@ -65,7 +65,7 @@ check('MCP server is local stdio', mcp.mcpServers?.moli?.type === 'stdio');
 check('MCP launcher uses PLUGIN_ROOT', mcp.mcpServers?.moli?.args?.[0]?.includes('${PLUGIN_ROOT}'));
 
 console.log('\n2. build output is self-contained');
-for (const file of ['server.mjs', join('lib', 'moli.js'), join('lib', 'install.js'), join('lib', 'search.js')]) {
+for (const file of ['server.mjs', join('lib', 'clean.js'), join('lib', 'moli.js'), join('lib', 'install.js'), join('lib', 'search.js')]) {
   check(`dist includes ${file}`, existsSync(join(dist, file)));
 }
 const logo = readFileSync(join(pluginRoot, 'assets', 'logo.svg'), 'utf8');
@@ -73,7 +73,7 @@ check('listing icon declares 512x512 dimensions', /<svg[^>]*\bwidth="512"[^>]*\b
 const serverText = readFileSync(join(dist, 'server.mjs'), 'utf8');
 check('build replaced the version placeholder', !serverText.includes('__MOLI_VERSION__'));
 check('dist imports only local modules', !/from\s+['"]\.\.\//u.test(serverText));
-for (const file of ['moli.js', 'install.js', 'search.js']) {
+for (const file of ['clean.js', 'moli.js', 'install.js', 'search.js']) {
   const source = readFileSync(join(repo, 'lib', file));
   const built = readFileSync(join(dist, 'lib', file));
   check(`dist core is current: ${file}`, source.equals(built), 'run npm run build:codex');

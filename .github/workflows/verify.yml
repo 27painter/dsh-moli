@@ -130,6 +130,9 @@ jobs:
       - name: improvements-verify (clampOutput, stripHidden, AbortSignal, insecureTls, DSH search provider)
         run: node verify/improvements-verify.mjs
 
+      - name: clean-verify (mainOnly, cleanLinks, compact semantic_tree_text, SERP extraction)
+        run: node verify/clean-verify.mjs
+
   engine:
     name: engine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
